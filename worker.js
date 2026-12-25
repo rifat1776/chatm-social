@@ -68,7 +68,8 @@ export default {
       return json(env, {
         ok: true,
         service: "chatm-server",
-        geminiKeyConfigured: Boolean(env.GEMINI_API_KEY),
+        geminiKeyConfigured: Boolean(env.GEMINI_API_KEY || env.GEMINI_API_KEY_2),
+        geminiKeyCount: [env.GEMINI_API_KEY, env.GEMINI_API_KEY_2].filter(Boolean).length,
         appTokenConfigured: Boolean(env.APP_TOKEN),
         rateLimitKvConfigured: Boolean(env.RATE_LIMIT_KV),
       });
@@ -96,7 +97,7 @@ export default {
 };
 
 async function handleChat(request, env, ctx) {
-  if (!env.GEMINI_API_KEY) {
+  if (!env.GEMINI_API_KEY && !env.GEMINI_API_KEY_2) {
     return json(env, { ok: false, error: "Server-এ GEMINI_API_KEY বসানো হয়নি" }, 500);
   }
 
@@ -160,12 +161,14 @@ async function handleChat(request, env, ctx) {
   const chain = modelInput === "auto" ? AUTO_CHAIN : [modelInput, ...AUTO_CHAIN.filter((m) => m !== modelInput)];
   const errors = [];
 
+  const keys = [env.GEMINI_API_KEY, env.GEMINI_API_KEY_2].filter(Boolean);
   for (const model of chain) {
+   for (let ki=0; ki<keys.length; ki++) {
     let upstream;
     try {
-      upstream = await callGemini(env, model, geminiRequest, stream);
+      upstream = await callGemini(keys[ki], model, geminiRequest, stream);
     } catch (error) {
-      errors.push({ model, error: "network" });
+      errors.push({ model, key: ki+1, error: "network" });
       continue;
     }
 
@@ -184,19 +187,17 @@ async function handleChat(request, env, ctx) {
     }
 
     const errorText = await upstream.text().catch(() => "");
-    errors.push({ model, status: upstream.status });
+    errors.push({ model, key: ki+1, status: upstream.status });
 
     // Key ভুল/permission সমস্যা হলে অন্য model try করে লাভ নেই।
-    if (isKeyError(upstream.status, errorText)) {
-      return json(env, {
-        ok: false,
-        error: "Server-এর Gemini key/permission-এ সমস্যা",
-        status: upstream.status,
-      }, 502);
+    if (isKeyError(upstream.status, errorText) || upstream.status===429) {
+      continue; // পরের key try
     }
     // 400 সাধারণত request/history সমস্যা; অন্য model-এও একই হবে।
     // তবে model-specific 400 হলে পরের model কাজ করতে পারে, তাই chain চলবে।
-    if (upstream.status === 401 || upstream.status === 403) break;
+    if (upstream.status === 401 || upstream.status === 403) continue;
+    break; // অন্য error-এ পরের model
+   }
   }
 
   return json(env, {
@@ -239,14 +240,14 @@ function buildGeminiRequest(payload) {
   return body;
 }
 
-function callGemini(env, model, body, stream) {
+function callGemini(apiKey, model, body, stream) {
   const method = stream ? "streamGenerateContent?alt=sse" : "generateContent";
   return fetch(`${GEMINI_BASE}${encodeURIComponent(model)}:${method}`, {
     method: "POST",
     headers: {
       "content-type": "application/json; charset=utf-8",
       accept: stream ? "text/event-stream" : "application/json",
-      "x-goog-api-key": env.GEMINI_API_KEY,
+      "x-goog-api-key": apiKey,
     },
     body: JSON.stringify(body),
   });
