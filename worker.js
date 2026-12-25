@@ -37,6 +37,7 @@ const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
 // Cloudflare Workers AI (env.AI binding; আলাদা API key লাগে না)
 const CF_CHAT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+const GEMINI_IMAGE_MODEL = "gemini-nano-banana-3";
 const CLOUDFLARE_MODEL_ID = "cloudflare"; // app model picker-এর id
 
 // ChatM Social-এর Auto router-এর সঙ্গে হুবহু একই chain (GeminiClient.AUTO_CHAIN)
@@ -419,10 +420,6 @@ async function callWorkersAiChat(env, geminiRequest, stream, limit) {
 async function handleImage(request, env, ctx) {
   const authError = checkAppToken(request, env);
   if (authError) return authError;
-  if (!env.AI || typeof env.AI.run !== "function") {
-    return json(env, { ok: false,
-      error: "Workers AI binding বসানো হয়নি — wrangler.toml-এ [ai] দিয়ে deploy করো" }, 503);
-  }
   let payload;
   try { payload = await request.json(); }
   catch { return json(env, { ok: false, error: "JSON ঠিক নেই" }, 400); }
@@ -439,6 +436,40 @@ async function handleImage(request, env, ctx) {
   }
   const steps = Math.min(8, Math.max(1,
     positiveInt(payload.steps, 4)));
+  // 1) Gemini Nano Banana 3 first, both keys. Paid-tier/quota failure
+  //    falls back silently to FLUX below.
+  const imgKeys = [env.GEMINI_API_KEY, env.GEMINI_API_KEY_2].filter(Boolean);
+  for (const key of imgKeys) {
+    try {
+      const up = await callGemini(key, GEMINI_IMAGE_MODEL, {
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: { responseModalities: ["TEXT", "IMAGE"],
+          imageConfig: { imageSize: "1K" } },
+      }, false);
+      if (!up.ok) continue;
+      const data = await up.json().catch(() => null);
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      for (const part of parts) {
+        const inline = part.inlineData || part.inline_data;
+        if (inline && typeof inline.data === "string" && inline.data.length > 100) {
+          const bin = atob(inline.data);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const headers = new Headers(corsHeaders(env));
+          headers.set("content-type", inline.mimeType || inline.mime_type || "image/png");
+          headers.set("cache-control", "no-store");
+          headers.set("x-model-used", GEMINI_IMAGE_MODEL);
+          headers.set("x-ratelimit-limit", String(limit.limit));
+          headers.set("x-ratelimit-remaining", String(Math.max(0, limit.limit - limit.used)));
+          return new Response(bytes, { status: 200, headers });
+        }
+      }
+    } catch { /* silent fallback */ }
+  }
+  // 2) FLUX fallback
+  if (!env.AI || typeof env.AI.run !== "function") {
+    return json(env, { ok: false, error: "ছবি বানানো গেল না, একটু পরে আবার try করো" }, 503);
+  }
   try {
     const out = await env.AI.run(CF_IMAGE_MODEL, { prompt, steps });
     let bytes = null;
