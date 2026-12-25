@@ -286,9 +286,9 @@ public class GeminiClient {
 
     /** Keep last ~30 turns; drop leading model/functionResponse turns so history starts clean. */
     static JSONArray trimContents(JSONArray contents) {
-        if (contents == null || contents.length() <= 30) return contents;
+        if (contents == null || contents.length() <= 18) return contents;
         JSONArray out = new JSONArray();
-        int from = contents.length() - 30;
+        int from = contents.length() - 18;
         while (from < contents.length()) {
             JSONObject turn = contents.optJSONObject(from);
             if (turn == null) { from++; continue; }

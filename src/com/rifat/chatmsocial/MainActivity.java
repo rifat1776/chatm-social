@@ -126,6 +126,10 @@ public class MainActivity extends Activity {
 
     // Chat screen state
     private String currentPlatform; // null = Chat (all)
+    private JSONArray conversations; // [{id,platform,title,updated,turns}]
+    private String currentConvId = "";
+    private String lastUserMsg = "";
+    private FrameLayout chatDrawer;
     private BrowserTool browserTool;
     private LinearLayout chatList;
     private ScrollView chatScroll;
@@ -207,12 +211,22 @@ public class MainActivity extends Activity {
             if (!isKnownModel(saved)) ed.putString("gemini_model", "auto");
             ed.apply();
         }
+        loadConversations();
         loadMcpToolsCache();
+        // Pre-warm MCP tools cache in background so first chat is fast.
+        if (mcpConnected() && (mcpToolsCache == null || mcpToolsCache.length() == 0
+                || System.currentTimeMillis() - prefs.getLong("mcp_tools_time",0) > 6L*3600*1000)) {
+            new Thread(new Runnable(){ public void run(){
+                try{ refreshMcpData(); }catch(Exception ignored){}
+            }}).start();
+        }
         PublishEngine.rescheduleAll(this);
         registerBackCallback();
         if (handleOAuthIntent(getIntent())) return;
         if (!prefs.getBoolean("welcome_seen", false)) showWelcome();
         else showHome();
+        // v4.3 AdMob: consent+preload quietly; NO ad on entry/home.
+        AdManager.get(this).prepare();
     }
 
 
@@ -234,7 +248,9 @@ public class MainActivity extends Activity {
     public void onBackPressed() { handleBack(); }
 
     private void handleBack() {
-        if (browserTool != null && browserTool.hideIfVisible()) {
+        if (chatDrawer != null && chatDrawer.getVisibility() == View.VISIBLE) {
+            hideChatDrawer();
+        } else if (browserTool != null && browserTool.hideIfVisible()) {
             return;
         } else if ("chat".equals(currentScreen)) {
             stopVoice();
@@ -635,7 +651,7 @@ public class MainActivity extends Activity {
         root.addView(dashboardStats());
         root.addView(quickActions());
 
-        // Chat card (v3.9): compact like platform cards, all kinds of chat.
+        // Chat card (v4.0): compact like platform cards, all kinds of chat.
         LinearLayout all = card();
         LinearLayout allRow = new LinearLayout(this);
         allRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -659,7 +675,11 @@ public class MainActivity extends Activity {
         allRow.addView(allMid);
         all.addView(allRow);
         all.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { showChat(null); }
+            public void onClick(View v) {
+                // v4.3: one small/capped ad on Chat entry, chat opens anyway.
+                AdManager.get(MainActivity.this).onChatOpened();
+                showChat(null);
+            }
         });
         root.addView(all);
 
@@ -1020,13 +1040,105 @@ public class MainActivity extends Activity {
         root.addView(appearanceCard());
         root.addView(sectionHeader("Privacy"));
         root.addView(privacyCard());
+        root.addView(sectionHeader("Update"));
+        root.addView(updateCard());
         root.addView(sectionHeader("About"));
         LinearLayout about = compactCard();
-        about.addView(text("ChatM Social  v3.9", 15, LIGHT_TEXT, true));
+        about.addView(text("ChatM Social  v4.3", 15, LIGHT_TEXT, true));
         about.addView(text(mcpConnected() ? "✅ Connect হয়েছে" : "○ Disconnect হয়েছে",
                 13, 0xFFB8B2D9, false));
         root.addView(about);
         setTabContent(scroll, "profile");
+    }
+
+    // ---------- Update check card (v4.3, beautiful gradient) ----------
+    private View updateCard() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColors(new int[]{0xFF3B1470, 0xFF262052, 0xFF4A1042});
+        bg.setOrientation(GradientDrawable.Orientation.TL_BR);
+        bg.setCornerRadius(dp(18));
+        bg.setStroke(dp(1), 0xFF7C3AED);
+        c.setBackground(bg);
+        c.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(2), 0, dp(2));
+        c.setLayoutParams(lp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView icon = text("🚀", 22, LIGHT_TEXT, true);
+        icon.setGravity(Gravity.CENTER);
+        GradientDrawable iconBg = new GradientDrawable();
+        iconBg.setShape(GradientDrawable.OVAL);
+        iconBg.setColors(new int[]{0xFF7C3AED, 0xFFDB2777});
+        iconBg.setOrientation(GradientDrawable.Orientation.TL_BR);
+        icon.setBackground(iconBg);
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
+        row.addView(icon);
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        mid.setPadding(dp(12), 0, 0, 0);
+        mid.addView(text("App Update", 17, LIGHT_TEXT, true));
+        mid.addView(text("এখন v" + UpdateChecker.currentVersion(this)
+                + " · GitHub থেকে latest check", 13, 0xFFB8B2D9, false));
+        row.addView(mid);
+        c.addView(row);
+
+        final TextView status = text("", 13, 0xFFD8D2F5, true);
+        status.setPadding(0, dp(8), 0, dp(4));
+        c.addView(status);
+
+        final Button btn = compactButton(primaryButton("🔄  Checking for update"));
+        btn.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        final String[] pendingUrl = {""};
+        final String[] pendingVer = {""};
+        final UpdateChecker.Callback cb = new UpdateChecker.Callback() {
+            public void onResult(boolean updateAvailable, String latest,
+                                 String apkUrl, String message) {
+                status.setText(message);
+                if (updateAvailable && apkUrl != null && !apkUrl.isEmpty()
+                        && message.startsWith("🎉")) {
+                    pendingUrl[0] = apkUrl;
+                    pendingVer[0] = latest;
+                    btn.setText("⬇️  Update download করো (v" + latest + ")");
+                    btn.setEnabled(true);
+                } else if (message.startsWith("⬇️")
+                        || message.startsWith("📦")) {
+                    btn.setText("🔄  Checking for update");
+                    btn.setEnabled(true);
+                    if (message.startsWith("📦")) {
+                        pendingUrl[0] = "";
+                    }
+                } else {
+                    btn.setText("🔄  Checking for update");
+                    btn.setEnabled(true);
+                }
+            }
+        };
+        btn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!pendingUrl[0].isEmpty()) {
+                    btn.setEnabled(false);
+                    UpdateChecker.downloadAndInstall(MainActivity.this,
+                            pendingUrl[0], pendingVer[0], cb);
+                } else {
+                    btn.setEnabled(false);
+                    status.setText("Checking…");
+                    UpdateChecker.check(MainActivity.this, cb);
+                }
+            }
+        });
+        c.addView(btn);
+        // Quiet auto-check when Settings opens (status text only).
+        UpdateChecker.check(this, cb);
+        return c;
     }
 
     private boolean isKnownModel(String m) {
@@ -1373,7 +1485,8 @@ public class MainActivity extends Activity {
         client.initialize();
         JSONArray tools = client.listTools();
         mcpToolsCache = tools;
-        prefs.edit().putString("mcp_tools_json", tools.toString()).apply();
+        prefs.edit().putString("mcp_tools_json", tools.toString())
+                .putLong("mcp_tools_time", System.currentTimeMillis()).apply();
         StringBuilder info = new StringBuilder();
         info.append(tools.length()).append(" tools পাওয়া গেছে");
         if (!client.serverInfo.trim().isEmpty()) {
@@ -3664,6 +3777,7 @@ public class MainActivity extends Activity {
         stopVoice();
         bubbleRefs.clear();
         currentPlatform = platform;
+        ensureConversation(platform);
         pendingImage = null;
         pendingJsonMode = false;
         LinearLayout root = rootLayout();
@@ -3687,16 +3801,12 @@ public class MainActivity extends Activity {
         LinearLayout topRow = new LinearLayout(this);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
-        Button back = new Button(this);
-        back.setText("←");
-        back.setTextColor(Color.WHITE);
-        back.setTextSize(22);
-        back.setBackgroundColor(Color.TRANSPARENT);
-        back.setPadding(dp(6), 0, dp(6), 0);
-        back.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { showHome(); }
-        });
-        topRow.addView(back);
+        Button histBtn = new Button(this);
+        histBtn.setText("☰"); histBtn.setTextSize(20); histBtn.setTextColor(Color.WHITE);
+        histBtn.setBackgroundColor(Color.TRANSPARENT); histBtn.setPadding(dp(6),0,dp(6),0);
+        histBtn.setOnClickListener(new View.OnClickListener(){
+            public void onClick(View v){ showChatDrawer(); }});
+        topRow.addView(histBtn);
         TextView title = text(platform == null ? "💬 Chat" : platform + " Chat",
                 22, LIGHT_TEXT, true);
         title.setSingleLine(true);
@@ -3704,6 +3814,12 @@ public class MainActivity extends Activity {
         title.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         topRow.addView(title);
+        Button newBtn = new Button(this);
+        newBtn.setText("✎"); newBtn.setTextSize(18); newBtn.setTextColor(Color.WHITE);
+        newBtn.setBackgroundColor(Color.TRANSPARENT); newBtn.setPadding(dp(6),0,dp(6),0);
+        newBtn.setOnClickListener(new View.OnClickListener(){
+            public void onClick(View v){ newChat(); }});
+        topRow.addView(newBtn);
         Button browserBtn = new Button(this);
         browserBtn.setText("🌐");
         browserBtn.setTextSize(16);
@@ -3750,6 +3866,11 @@ public class MainActivity extends Activity {
         header.addView(modelRow);
         root.addView(header);
         refreshModelPill();
+        if (platform == null) {
+            // v4.3: small banner only inside Chat (never on entry/home).
+            try { root.addView(AdManager.get(this).createChatBanner()); }
+            catch (Exception ignored) { }
+        }
 
         // Quick chips
         LinearLayout chips = new LinearLayout(this);
@@ -3838,6 +3959,7 @@ public class MainActivity extends Activity {
                 String msg = chatInput.getText().toString().trim();
                 if (msg.isEmpty() && pendingImage == null) return;
                 chatInput.setText("");
+                clearVoiceDraft();
                 sendMessage(msg);
             }
         });
@@ -3928,7 +4050,239 @@ public class MainActivity extends Activity {
         chatInput.setSelection(prompt.length());
     }
 
-    private String historyKey() { return currentPlatform == null ? "__ALL__" : currentPlatform; }
+
+    // ---------- Chat history (v4.0, ChatGPT/Gemini style) ----------
+    private String platformKey(String platform){ return platform==null?"__ALL__":platform; }
+    private void loadConversations(){
+        conversations = new JSONArray();
+        try{
+            String raw = prefs.getString("conversations_v4","");
+            if(raw!=null && !raw.isEmpty()) conversations = new JSONArray(raw);
+        }catch(Exception ignored){ conversations = new JSONArray(); }
+        for(int i=0;i<conversations.length();i++){
+            JSONObject c=conversations.optJSONObject(i);
+            if(c==null) continue;
+            JSONArray turns=c.optJSONArray("turns");
+            histories.put(c.optString("id"), turns==null?new JSONArray():turns);
+        }
+    }
+    private void saveConversations(){
+        if(conversations==null) return;
+        try{
+            for(int i=0;i<conversations.length();i++){
+                JSONObject c=conversations.optJSONObject(i);
+                if(c==null) continue;
+                JSONArray h=histories.get(c.optString("id"));
+                if(h!=null) c.put("turns", h);
+            }
+            // prune empty old conversations (keep current)
+            JSONArray keep=new JSONArray();
+            for(int i=0;i<conversations.length();i++){
+                JSONObject c=conversations.optJSONObject(i);
+                JSONArray t=c==null?null:c.optJSONArray("turns");
+                if(c!=null && (c.optString("id").equals(currentConvId)
+                        || (t!=null && t.length()>0))) keep.put(c);
+            }
+            conversations=keep;
+            prefs.edit().putString("conversations_v4", conversations.toString()).apply();
+        }catch(Exception ignored){}
+    }
+    private JSONObject convById(String id){
+        for(int i=0;i<conversations.length();i++){
+            JSONObject c=conversations.optJSONObject(i);
+            if(c!=null && id.equals(c.optString("id"))) return c;
+        }
+        return null;
+    }
+    private JSONObject createConversation(String platform){
+        JSONObject c=new JSONObject();
+        String id="c"+System.currentTimeMillis()+"_"+(int)(Math.random()*100000);
+        try{
+            c.put("id",id); c.put("platform",platformKey(platform));
+            c.put("title","নতুন chat"); c.put("updated",System.currentTimeMillis());
+            c.put("turns",new JSONArray());
+        }catch(Exception ignored){}
+        conversations.put(c);
+        histories.put(id,new JSONArray());
+        return c;
+    }
+    private void ensureConversation(String platform){
+        if(conversations==null) loadConversations();
+        String key=platformKey(platform);
+        // reopen most recent conversation for this platform/Chat
+        JSONObject best=null;
+        for(int i=0;i<conversations.length();i++){
+            JSONObject c=conversations.optJSONObject(i);
+            if(c!=null && key.equals(c.optString("platform"))){
+                if(best==null || c.optLong("updated")>best.optLong("updated")) best=c;
+            }
+        }
+        if(best==null) best=createConversation(platform);
+        currentConvId=best.optString("id");
+        if(!histories.containsKey(currentConvId)){
+            JSONArray t=best.optJSONArray("turns");
+            histories.put(currentConvId, t==null?new JSONArray():t);
+        }
+    }
+    private void touchConversation(String firstMsg){
+        JSONObject c=convById(currentConvId);
+        if(c!=null){
+            try{
+                c.put("updated",System.currentTimeMillis());
+                if("নতুন chat".equals(c.optString("title")) && firstMsg!=null
+                        && !firstMsg.trim().isEmpty()){
+                    String t=firstMsg.trim().replaceAll("\\s+"," ");
+                    if(t.length()>42) t=t.substring(0,42)+"…";
+                    c.put("title",t);
+                }
+            }catch(Exception ignored){}
+        }
+        saveConversations();
+    }
+    private void newChat(){
+        saveConversations();
+        JSONObject c=createConversation(currentPlatform);
+        currentConvId=c.optString("id");
+        chatGeneration++;
+        showChat(currentPlatform);
+        // showChat re-ensures latest; force the fresh one
+        currentConvId=c.optString("id");
+    }
+    private void switchConversation(JSONObject c){
+        saveConversations();
+        String plat=c.optString("platform","__ALL__");
+        currentPlatform="__ALL__".equals(plat)?null:plat;
+        currentConvId=c.optString("id");
+        chatGeneration++;
+        hideChatDrawer();
+        showChat(currentPlatform);
+        currentConvId=c.optString("id");
+        // re-render chosen conversation (showChat may have picked latest)
+        bubbleRefs.clear();
+        if(chatList!=null){ chatList.removeAllViews(); renderHistory(); }
+    }
+    private void confirmDeleteConversation(final JSONObject c){
+        new AlertDialog.Builder(this)
+            .setTitle("Chat মুছবে?")
+            .setMessage(c.optString("title","নতুন chat"))
+            .setPositiveButton("মুছো", new DialogInterface.OnClickListener(){
+                public void onClick(DialogInterface d,int w){
+                    JSONArray keep=new JSONArray();
+                    for(int i=0;i<conversations.length();i++){
+                        JSONObject o=conversations.optJSONObject(i);
+                        if(o!=null && !o.optString("id").equals(c.optString("id"))) keep.put(o);
+                    }
+                    conversations=keep;
+                    histories.remove(c.optString("id"));
+                    if(c.optString("id").equals(currentConvId)){
+                        currentConvId="";
+                        ensureConversation(currentPlatform);
+                    }
+                    saveConversations();
+                    hideChatDrawer();
+                    showChat(currentPlatform);
+                }})
+            .setNegativeButton("না", null).show();
+    }
+    private void hideChatDrawer(){
+        if(chatDrawer!=null) chatDrawer.setVisibility(View.GONE);
+    }
+    private void showChatDrawer(){
+        saveConversations();
+        if(chatDrawer!=null && chatDrawer.getParent()!=null)
+            ((ViewGroup)chatDrawer.getParent()).removeView(chatDrawer);
+        chatDrawer=new FrameLayout(this);
+        chatDrawer.setBackgroundColor(0x99000000);
+        chatDrawer.setOnClickListener(new View.OnClickListener(){
+            public void onClick(View v){ hideChatDrawer(); }});
+        LinearLayout panel=new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg=new GradientDrawable();
+        bg.setColor(BG_DEEP); bg.setCornerRadius(dp(18)); bg.setStroke(dp(1),CARD_STROKE);
+        panel.setBackground(bg);
+        panel.setPadding(dp(12),dp(12),dp(12),dp(12));
+        int sw=getResources().getDisplayMetrics().widthPixels;
+        FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(
+            (int)(sw*0.84f), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START);
+        panel.setLayoutParams(lp);
+        panel.setOnClickListener(new View.OnClickListener(){
+            public void onClick(View v){}});
+        LinearLayout head=new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t=text("Chat history",18,LIGHT_TEXT,true);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,1f));
+        head.addView(t);
+        Button nb=new Button(this);
+        nb.setText("＋ নতুন"); nb.setTextSize(13); nb.setAllCaps(false);
+        nb.setTextColor(Color.WHITE);
+        GradientDrawable nbg=new GradientDrawable();
+        nbg.setColor(0xFF7C3AED); nbg.setCornerRadius(dp(14));
+        nb.setBackground(nbg); nb.setPadding(dp(12),dp(6),dp(12),dp(6));
+        nb.setOnClickListener(new View.OnClickListener(){
+            public void onClick(View v){ hideChatDrawer(); newChat(); }});
+        head.addView(nb);
+        panel.addView(head);
+        ScrollView sv=new ScrollView(this);
+        sv.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,0,1f));
+        LinearLayout list=new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(0,dp(10),0,dp(10));
+        // sort by updated desc (simple selection)
+        java.util.List<JSONObject> items=new ArrayList<JSONObject>();
+        for(int i=0;i<conversations.length();i++){
+            JSONObject c=conversations.optJSONObject(i);
+            if(c!=null) items.add(c);
+        }
+        java.util.Collections.sort(items,new java.util.Comparator<JSONObject>(){
+            public int compare(JSONObject a,JSONObject b){
+                long d=b.optLong("updated")-a.optLong("updated");
+                return d>0?1:d<0?-1:0;
+            }});
+        if(items.isEmpty())
+            list.addView(text("এখনো কোনো chat নেই",14,HINT_TEXT,false));
+        for(final JSONObject c: items){
+            boolean cur=c.optString("id").equals(currentConvId);
+            LinearLayout row=new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable rbg=new GradientDrawable();
+            rbg.setColor(cur?CARD_COLOR:CARD_ALT);
+            rbg.setCornerRadius(dp(14));
+            if(cur) rbg.setStroke(dp(1),0xFF7C3AED);
+            row.setBackground(rbg);
+            row.setPadding(dp(12),dp(9),dp(12),dp(9));
+            LinearLayout.LayoutParams rlp=new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.setMargins(0,dp(3),0,dp(3));
+            row.setLayoutParams(rlp);
+            TextView title=text(c.optString("title","নতুন chat"),15,LIGHT_TEXT,cur);
+            title.setSingleLine(true);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(title);
+            String plat=c.optString("platform","__ALL__");
+            String when=new SimpleDateFormat("d MMM, h:mm a",Locale.US)
+                .format(new Date(c.optLong("updated")));
+            row.addView(text(("__ALL__".equals(plat)?"💬 Chat":plat)+" · "+when,
+                12,HINT_TEXT,false));
+            row.setOnClickListener(new View.OnClickListener(){
+                public void onClick(View v){ switchConversation(c); }});
+            row.setOnLongClickListener(new View.OnLongClickListener(){
+                public boolean onLongClick(View v){
+                    confirmDeleteConversation(c); return true; }});
+            list.addView(row);
+        }
+        list.addView(text("মুছতে chat-এ long-press করো",12,HINT_TEXT,false));
+        sv.addView(list);
+        panel.addView(sv);
+        chatDrawer.addView(panel);
+        ViewGroup content=(ViewGroup)findViewById(android.R.id.content);
+        content.addView(chatDrawer,new ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private String historyKey() { return currentConvId; }
 
     private JSONArray history() { return historyFor(historyKey()); }
 
@@ -3957,7 +4311,17 @@ public class MainActivity extends Activity {
             StringBuilder sb = new StringBuilder();
             for (int j = 0; j < parts.length(); j++) {
                 JSONObject p = parts.optJSONObject(j);
-                if (p != null && p.has("text")) sb.append(p.optString("text"));
+                if (p == null) continue;
+                if (p.has("text")) sb.append(p.optString("text"));
+                else if (p.has("functionCall")) {
+                    JSONObject fc = p.optJSONObject("functionCall");
+                    if (sb.length()>0) sb.append("\n");
+                    sb.append("🔧 ").append(fc==null?"action":fc.optString("name","action"));
+                } else if (p.has("inlineData")) {
+                    if (sb.length()>0) sb.append("\n");
+                    sb.append("🖼️ (ছবি)");
+                }
+                // functionResponse parts are tool results — not shown as bubbles
             }
             if (sb.length() > 0) addBubble(sb.toString(), "user".equals(role), i);
         }
@@ -4092,6 +4456,7 @@ public class MainActivity extends Activity {
         JSONArray kept = new JSONArray();
         for (int i = 0; i <= ref.historyIndex && i < h.length(); i++) kept.put(h.opt(i));
         histories.put(historyKey(), kept);
+        saveConversations();
         int childIdx = chatList.indexOfChild(ref.view);
         if (childIdx >= 0) {
             for (int i = chatList.getChildCount() - 1; i > childIdx; i--) {
@@ -4126,6 +4491,7 @@ public class MainActivity extends Activity {
                                 if (i != ref.historyIndex) kept.put(h.opt(i));
                             }
                             histories.put(historyKey(), kept);
+        saveConversations();
                             for (BubbleRef r : bubbleRefs) {
                                 if (r.historyIndex > ref.historyIndex) r.historyIndex--;
                             }
@@ -4155,6 +4521,9 @@ public class MainActivity extends Activity {
     }
 
     private void sendMessage(String msg) {
+        voiceCommittedText = "";
+        if (chatInput != null) chatInput.setText("");
+        lastUserMsg = msg == null ? "" : msg;
         if (!prefs.getBoolean("chips_done", false)) {
             prefs.edit().putBoolean("chips_done", true).apply();
             if (chipScrollView != null) chipScrollView.setVisibility(View.GONE);
@@ -4177,6 +4546,7 @@ public class MainActivity extends Activity {
             parts.put(new JSONObject().put("text", msg.isEmpty() ? "এই ছবিটা দেখো" : msg));
             userTurn.put("parts", parts);
             history().put(userTurn);
+            touchConversation(msg);
         } catch (Exception e) {
             addBubble("❌ " + e.getMessage(), false);
             return;
@@ -4185,7 +4555,18 @@ public class MainActivity extends Activity {
     }
 
     private void callGemini(final int depth) {
-        final String model = prefs.getString("gemini_model", "auto");
+        String chosenModel = prefs.getString("gemini_model", "auto");
+        // Fast path: short simple chat in Auto -> fastest model first
+        // (server still falls back to the full chain if it fails).
+        if (depth == 0 && "auto".equals(chosenModel) && pendingImage == null) {
+            String m = lastUserMsg.toLowerCase(Locale.US);
+            String[] heavy = {"post","publish","browser","website","http","analytics",
+                "schedule","comment","message","search","খোঁজ","পোস্ট","ওয়েবসাইট","ব্রাউজ"};
+            boolean simple = m.length() > 0 && m.length() <= 140;
+            for (String h : heavy) if (m.contains(h)) simple = false;
+            if (simple) chosenModel = "gemini-3.5-flash-lite";
+        }
+        final String model = chosenModel;
         String savedThinking = prefs.getString("thinking", "low");
         final String thinking = "default".equals(savedThinking) ? "low" : savedThinking;
         final boolean grounding = prefs.getBoolean("grounding", false);
@@ -4440,6 +4821,7 @@ public class MainActivity extends Activity {
             }
             modelTurn.put("parts", parts);
             historyFor(histKey).put(modelTurn);
+            saveConversations();
         } catch (Exception ignored) {}
 
         lastAnsweredModel = modelUsed;
@@ -5254,6 +5636,7 @@ public class MainActivity extends Activity {
                 userTurn.put("role", "user");
                 userTurn.put("parts", responses);
                 historyFor(histKey).put(userTurn);
+                saveConversations();
             } catch (Exception ignored) {}
             callGemini(depth + 1);
         }
@@ -5282,6 +5665,16 @@ public class MainActivity extends Activity {
         if (chatInput != null) {
             chatInput.setHint(listening ? "🎤 শুনছি… বলতেই থাকো (বন্ধ করতে ⏹️ চাপ দাও)"
                     : "লিখো বা voice দাও…");
+        }
+    }
+
+    /** Sent text must never come back in next dictation. */
+    private void clearVoiceDraft() {
+        voiceCommittedText = "";
+        if (voiceListening) {
+            voiceGeneration++; // ignore in-flight partials of sent text
+            try { if (recognizer != null) recognizer.cancel(); } catch (Exception ignored) {}
+            restartVoiceDelayed(500);
         }
     }
 
@@ -5652,13 +6045,24 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        try { AdManager.get(this).pauseBanner(); } catch (Exception ignored) { }
         // Leaving the app (or opening picker/dialog) stops listening.
+        // Browser is deliberately NOT paused: music/video keep playing
+        // in background (BrowserService foreground + keep-alive JS).
         stopVoice();
         super.onPause();
     }
 
     @Override
+    protected void onResume() {
+        try { AdManager.get(this).resumeBanner(); } catch (Exception ignored) { }
+        super.onResume();
+        if (browserTool != null) browserTool.onAppResume();
+    }
+
+    @Override
     protected void onDestroy() {
+        try { AdManager.get(this).destroyBanner(); } catch (Exception ignored) { }
         voiceGeneration++;
         setMicState(false);
         destroyRecognizer();

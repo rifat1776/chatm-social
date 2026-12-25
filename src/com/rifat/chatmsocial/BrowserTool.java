@@ -8,6 +8,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -25,6 +26,16 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.EditText;
+import android.widget.HorizontalScrollView;
+import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.net.Uri;
+import android.os.Environment;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -51,12 +62,30 @@ public class BrowserTool {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private FrameLayout overlay;
     private WebView web;
-    private TextView urlView;
+    private EditText urlView;
+    private FrameLayout webWrap;
+    private LinearLayout tabBar;
+    private final List<WebView> tabs=new ArrayList<WebView>();
+    private int activeTab=0;
+    private boolean desktopMode;
+    private Button desktopBtn;
+    private final List<String> visited=new ArrayList<String>();
     private TextView statusView;
     private ProgressBar progress;
     private Callback pendingLoad;
     private int loadToken;
     private boolean pageLoading;
+    private LinearLayout panel;
+    private FrameLayout panelWrap;
+    private Button modeBtn;
+    private Button fullBtn;
+    private boolean userControl; // false=Auto (AI), true=user manual
+    private boolean fullscreen;
+    private TextView bubble;
+    private TextView closeZone;
+    private boolean minimized;
+    private int savedW, savedH, savedX, savedY;
+    public boolean isUserControl(){return userControl;}
 
     public BrowserTool(Activity activity) { this.activity = activity; }
 
@@ -65,18 +94,96 @@ public class BrowserTool {
     }
 
     public boolean isVisible() {
-        return overlay != null && overlay.getVisibility() == View.VISIBLE;
+        return overlay != null && overlay.getVisibility() == View.VISIBLE && !minimized;
     }
+    public boolean isMinimized(){ return minimized; }
 
     /** Hide panel (keep page). Returns true if it was visible. */
     public boolean hideIfVisible() {
         if (!isVisible()) return false;
-        overlay.setVisibility(View.GONE);
+        minimize();
         return true;
     }
+    public void minimize(){
+        ensurePanel();
+        for(WebView w: tabs){ try{ w.evaluateJavascript(
+            "(function(){var vs=document.querySelectorAll('video,audio');window.__chatmWasPlaying=false;"
+            +"for(var i=0;i<vs.length;i++)if(!vs[i].paused&&!vs[i].ended)window.__chatmWasPlaying=true;return 'ok';})()",null);
+            }catch(Exception ignored){} }
+        minimized=true;
+        // Do NOT set GONE/INVISIBLE: Chromium then pauses YouTube/music.
+        // Keep panel laid out at same size, only scaled+transparent.
+        panelWrap.setVisibility(View.VISIBLE);
+        panelWrap.setAlpha(0f);
+        panelWrap.setScaleX(0.01f); panelWrap.setScaleY(0.01f);
+        bubble.setVisibility(View.VISIBLE);
+        overlay.setVisibility(View.VISIBLE);
+        overlay.bringToFront();
+        bubble.bringToFront();
+        setKeepAlive(true);
+        BrowserService.start(activity);
+    }
+    public void restore(){
+        ensurePanel();
+        minimized=false;
+        bubble.setVisibility(View.GONE);
+        panelWrap.setVisibility(View.VISIBLE);
+        panelWrap.setAlpha(1f);
+        panelWrap.setScaleX(1f); panelWrap.setScaleY(1f);
+        overlay.setVisibility(View.VISIBLE);
+        overlay.bringToFront();
+        for(WebView w: tabs){ try{ w.evaluateJavascript("window.__chatmWasPlaying=false;'ok'",null); }catch(Exception ignored){} }
+        fitPage();
+    }
+    /** Media keep-alive: page thinks it is visible; resume playing media. */
+    private void setKeepAlive(boolean on){
+        for(WebView w: tabs){
+            try{ w.evaluateJavascript(KEEP_ALIVE_JS, null);
+                 w.evaluateJavascript("window.__chatmKeepAlive="+(on?"true":"false")+";'ok'", null);
+            }catch(Exception ignored){}
+        }
+    }
+    public void onAppResume(){
+        for(WebView w: tabs){ try{ w.onResume(); w.resumeTimers(); }catch(Exception ignored){} }
+        setKeepAlive(true);
+    }
+    /** Fit page to current window width (reflow like fullscreen, no crop). */
+    private void fitPage(){
+        if(web==null) return;
+        try{ web.evaluateJavascript(FIT_JS, null); }catch(Exception ignored){}
+    }
+    private static final String KEEP_ALIVE_JS =
+        "(function(){if(window.__chatmKA)return 'ok';window.__chatmKA=true;"
+        +"try{Object.defineProperty(document,'hidden',{get:function(){return false;}});"
+        +"Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';}});}catch(e){}"
+        +"document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);"
+        +"setInterval(function(){if(!window.__chatmKeepAlive||!window.__chatmWasPlaying)return;"
+        +"var vs=document.querySelectorAll('video,audio');"
+        +"for(var i=0;i<vs.length;i++){var v=vs[i];"
+        +"if(v.paused&&!v.ended&&v.readyState>2&&v.currentTime>0){var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}}"
+        +"},1500);return 'ok';})()";
+    private static final String FIT_JS =
+        "(function(){try{"
+        +"var m=document.querySelector('meta[name=viewport]');"
+        +"if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}"
+        +"var c=(m.getAttribute('content')||'');"
+        +"if(!/width *= *device-width/i.test(c))"
+        +"m.setAttribute('content','width=device-width, initial-scale=1, maximum-scale=5, user-scalable=yes');"
+        +"var st=document.getElementById('__chatm_fit');"
+        +"if(!st){st=document.createElement('style');st.id='__chatm_fit';"
+        +"st.textContent='html,body{max-width:100%!important;overflow-x:hidden!important}"
+        +"img,video{max-width:100%!important}';"
+        +"(document.head||document.documentElement).appendChild(st);}"
+        +"window.dispatchEvent(new Event('resize'));"
+        +"}catch(e){}return 'ok';})()";
 
     public void showPanel() {
         ensurePanel();
+        minimized=false;
+        if(bubble!=null) bubble.setVisibility(View.GONE);
+        if(panelWrap!=null){ panelWrap.setVisibility(View.VISIBLE);
+            panelWrap.setAlpha(1f); panelWrap.setScaleX(1f); panelWrap.setScaleY(1f); }
+        BrowserService.start(activity);
         overlay.setVisibility(View.VISIBLE);
         overlay.bringToFront();
         if (web.getUrl() == null) {
@@ -113,17 +220,21 @@ public class BrowserTool {
     private void ensurePanel() {
         if (overlay != null) return;
         overlay = new FrameLayout(activity);
-        overlay.setBackgroundColor(0xB3000000);
-        LinearLayout panel = new LinearLayout(activity);
+        overlay.setBackgroundColor(0x00000000);
+        overlay.setClickable(false); overlay.setFocusable(false);
+        panel = new LinearLayout(activity);
         panel.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable pbg = new GradientDrawable();
         pbg.setColor(BG); pbg.setCornerRadius(dp(18)); pbg.setStroke(dp(1), STROKE);
         panel.setBackground(pbg);
         panel.setPadding(dp(8), dp(8), dp(8), dp(8));
+        int sw = activity.getResources().getDisplayMetrics().widthPixels;
+        int sh = activity.getResources().getDisplayMetrics().heightPixels;
         FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        plp.setMargins(dp(6), dp(28), dp(6), dp(6));
-        panel.setLayoutParams(plp);
+                (int)(sw*0.82f), (int)(sh*0.55f), Gravity.TOP|Gravity.END);
+        plp.setMargins(dp(8), dp(64), dp(8), dp(8));
+        panel.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout head = new LinearLayout(activity);
         head.setOrientation(LinearLayout.HORIZONTAL);
@@ -132,19 +243,18 @@ public class BrowserTool {
         title.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         head.addView(title);
-        Button back = smallBtn("←");
-        back.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { if (web.canGoBack()) web.goBack(); }
-        });
-        head.addView(back);
-        Button reload = smallBtn("↻");
-        reload.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { web.reload(); }
-        });
-        head.addView(reload);
-        Button hide = smallBtn("লুকাও");
+        makeDraggable(head);
+        modeBtn = smallBtn("✋ আমি control নেব");
+        modeBtn.setOnClickListener(new View.OnClickListener(){
+            public void onClick(View v){ setUserControl(!userControl); }});
+        head.addView(modeBtn);
+        fullBtn = smallBtn("⛶");
+        fullBtn.setOnClickListener(new View.OnClickListener(){
+            public void onClick(View v){ toggleFullscreen(); }});
+        head.addView(fullBtn);
+        Button hide = smallBtn("—");
         hide.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { overlay.setVisibility(View.GONE); }
+            public void onClick(View v) { minimize(); }
         });
         head.addView(hide);
         Button close = smallBtn("✕");
@@ -154,11 +264,33 @@ public class BrowserTool {
         head.addView(close);
         panel.addView(head);
 
-        urlView = label("", 11, HINT, false);
-        urlView.setSingleLine(true);
-        urlView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        urlView.setPadding(dp(4), dp(4), dp(4), dp(4));
+        urlView = new EditText(activity);
+        urlView.setTextSize(12); urlView.setTextColor(LIGHT); urlView.setHintTextColor(HINT);
+        urlView.setHint("URL বা search লিখো…"); urlView.setSingleLine(true);
+        urlView.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+        GradientDrawable abg=new GradientDrawable(); abg.setColor(ALT); abg.setCornerRadius(dp(14)); abg.setStroke(dp(1),STROKE);
+        urlView.setBackground(abg); urlView.setPadding(dp(10),dp(6),dp(10),dp(6));
+        urlView.setOnEditorActionListener(new TextView.OnEditorActionListener(){
+            public boolean onEditorAction(TextView v,int id,android.view.KeyEvent e){
+                String q=v.getText().toString().trim(); if(q.isEmpty()) return true;
+                setUserControl(false);
+                if(q.contains(".") && !q.contains(" ")) web.loadUrl(normalizeUrl(q));
+                else { try{ web.loadUrl("https://www.google.com/search?q="+java.net.URLEncoder.encode(q,"UTF-8")); }catch(Exception ex){} }
+                return true; }});
         panel.addView(urlView);
+        LinearLayout tools=new LinearLayout(activity); tools.setOrientation(LinearLayout.HORIZONTAL);
+        Button back=smallBtn("←"); back.setOnClickListener(new View.OnClickListener(){public void onClick(View v){if(web.canGoBack())web.goBack();}}); tools.addView(back);
+        Button fwd=smallBtn("→"); fwd.setOnClickListener(new View.OnClickListener(){public void onClick(View v){if(web.canGoForward())web.goForward();}}); tools.addView(fwd);
+        Button reload=smallBtn("↻"); reload.setOnClickListener(new View.OnClickListener(){public void onClick(View v){web.reload();}}); tools.addView(reload);
+        Button find=smallBtn("🔍"); find.setOnClickListener(new View.OnClickListener(){public void onClick(View v){findInPage();}}); tools.addView(find);
+        desktopBtn=smallBtn("🖥"); desktopBtn.setOnClickListener(new View.OnClickListener(){public void onClick(View v){toggleDesktop();}}); tools.addView(desktopBtn);
+        Button hist=smallBtn("🕘"); hist.setOnClickListener(new View.OnClickListener(){public void onClick(View v){showVisited();}}); tools.addView(hist);
+        Button shot=smallBtn("📷"); shot.setOnClickListener(new View.OnClickListener(){public void onClick(View v){screenshot();}}); tools.addView(shot);
+        Button zin=smallBtn("＋"); zin.setOnClickListener(new View.OnClickListener(){public void onClick(View v){web.zoomIn();}}); tools.addView(zin);
+        Button zout=smallBtn("－"); zout.setOnClickListener(new View.OnClickListener(){public void onClick(View v){web.zoomOut();}}); tools.addView(zout);
+        HorizontalScrollView tscroll=new HorizontalScrollView(activity); tscroll.addView(tools); panel.addView(tscroll);
+        tabBar=new LinearLayout(activity); tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        HorizontalScrollView tabScroll=new HorizontalScrollView(activity); tabScroll.addView(tabBar); panel.addView(tabScroll);
 
         progress = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
@@ -169,16 +301,32 @@ public class BrowserTool {
         web = new WebView(activity);
         web.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        web.setInitialScale(0);
+        if (Build.VERSION.SDK_INT >= 26)
+            web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+        web.setOverScrollMode(View.OVER_SCROLL_NEVER);
         WebSettings ws = web.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
+        ws.setDatabaseEnabled(true);
+        ws.setCacheMode(WebSettings.LOAD_DEFAULT);
+        ws.setLoadsImagesAutomatically(true);
+        ws.setBlockNetworkImage(false);
+        ws.setBlockNetworkLoads(false);
+        ws.setMediaPlaybackRequiresUserGesture(false);
+        ws.setOffscreenPreRaster(true);
+        ws.setJavaScriptCanOpenWindowsAutomatically(true);
+        ws.setSupportMultipleWindows(false);
+        ws.setTextZoom(100);
         ws.setLoadWithOverviewMode(true);
         ws.setUseWideViewPort(true);
+        ws.setSupportZoom(true);
         ws.setBuiltInZoomControls(true);
         ws.setDisplayZoomControls(false);
         ws.setAllowFileAccess(false);
         ws.setAllowContentAccess(false);
-        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         ws.setSaveFormData(false);
         if (Build.VERSION.SDK_INT >= 26) ws.setSafeBrowsingEnabled(true);
         if (Build.VERSION.SDK_INT >= 26)
@@ -186,11 +334,7 @@ public class BrowserTool {
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
         web.setDownloadListener(new android.webkit.DownloadListener() {
-            public void onDownloadStart(String url, String ua, String cd,
-                                        String mime, long len) {
-                Toast.makeText(activity, "⚠️ Download বন্ধ রাখা হয়েছে",
-                        Toast.LENGTH_SHORT).show();
-            }
+            public void onDownloadStart(String url, String ua, String cd, String mime, long len) { startDownload(url, ua, cd, mime); }
         });
         web.setWebChromeClient(new WebChromeClient() {
             public void onProgressChanged(WebView v, int p) {
@@ -215,7 +359,12 @@ public class BrowserTool {
             }
             public void onPageFinished(WebView v, String url) {
                 pageLoading = false;
+                if(url!=null && url.startsWith("http") && !visited.contains(url)){ visited.add(0,url); if(visited.size()>50) visited.remove(visited.size()-1); }
+                refreshTabBar();
                 urlView.setText(url == null ? "" : url);
+                try{ v.evaluateJavascript(KEEP_ALIVE_JS,null);
+                     v.evaluateJavascript("window.__chatmKeepAlive=true;'ok'",null);
+                     v.evaluateJavascript(FIT_JS,null); }catch(Exception ignored){}
                 finishLoad();
             }
             public void onReceivedError(WebView v, WebResourceRequest req,
@@ -233,22 +382,337 @@ public class BrowserTool {
                 finishLoad();
             }
         });
-        panel.addView(web);
+        web.setOnTouchListener(new View.OnTouchListener(){
+            public boolean onTouch(View v, MotionEvent e){ return minimized ? false : !userControl; }});
+        webWrap=new FrameLayout(activity);
+        webWrap.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1f));
+        web.setLayoutParams(new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+        webWrap.addView(web); panel.addView(webWrap);
+        tabs.add(web); activeTab=0; refreshTabBar();
 
-        statusView = label("তুমি নিজে ছুঁয়ে login / CAPTCHA করতে পারো", 12, HINT, false);
+        statusView = label("🤖 Auto — AI নিজে browse করছে", 12, HINT, false);
         statusView.setSingleLine(true);
         statusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         statusView.setPadding(dp(4), dp(5), dp(4), 0);
         panel.addView(statusView);
 
-        overlay.addView(panel);
+        panelWrap = new FrameLayout(activity);
+        panelWrap.setLayoutParams(plp);
+        panelWrap.setElevation(dp(12));
+        panelWrap.addView(panel);
+        TextView grip = label("⤡", 18, HINT, true);
+        grip.setGravity(Gravity.CENTER);
+        GradientDrawable gbg = new GradientDrawable();
+        gbg.setColor(ALT); gbg.setCornerRadius(dp(10)); gbg.setStroke(dp(1), STROKE);
+        grip.setBackground(gbg);
+        FrameLayout.LayoutParams glp = new FrameLayout.LayoutParams(dp(34), dp(34),
+                Gravity.BOTTOM|Gravity.END);
+        grip.setLayoutParams(glp);
+        makeResizable(grip);
+        panelWrap.addView(grip);
+        overlay.addView(panelWrap);
+        bubble = label("🌐", 24, LIGHT, true);
+        bubble.setGravity(Gravity.CENTER);
+        GradientDrawable bbg=new GradientDrawable();
+        bbg.setShape(GradientDrawable.OVAL); bbg.setColor(0xFF7C3AED);
+        bbg.setStroke(dp(2), STROKE);
+        bubble.setBackground(bbg);
+        bubble.setElevation(dp(14));
+        FrameLayout.LayoutParams blp=new FrameLayout.LayoutParams(dp(54),dp(54),
+                Gravity.END|Gravity.CENTER_VERTICAL);
+        blp.setMargins(dp(6),dp(6),dp(6),dp(6));
+        bubble.setLayoutParams(blp);
+        bubble.setVisibility(View.GONE);
+        makeBubbleDraggable(bubble);
+        overlay.addView(bubble);
+        closeZone = label("✕  Browser বন্ধ", 15, LIGHT, true);
+        closeZone.setGravity(Gravity.CENTER);
+        GradientDrawable czbg=new GradientDrawable();
+        czbg.setColor(0xCCDC2626); czbg.setCornerRadius(dp(28)); czbg.setStroke(dp(2),0xFFFFFFFF);
+        closeZone.setBackground(czbg); closeZone.setElevation(dp(13));
+        FrameLayout.LayoutParams czlp=new FrameLayout.LayoutParams(dp(170),dp(56),
+                Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+        czlp.setMargins(dp(8),dp(8),dp(8),dp(28));
+        closeZone.setLayoutParams(czlp); closeZone.setVisibility(View.GONE);
+        overlay.addView(closeZone);
         ViewGroup content = (ViewGroup) activity.findViewById(android.R.id.content);
         content.addView(overlay, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
+
+    private void refreshTabBar(){
+        if(tabBar==null) return; tabBar.removeAllViews();
+        for(int i=0;i<tabs.size();i++){
+            final int idx=i; WebView w=tabs.get(i);
+            String t=w.getTitle(); if(t==null||t.isEmpty()) t="Tab "+(i+1);
+            if(t.length()>14) t=t.substring(0,14)+"…";
+            Button b=smallBtn((i==activeTab?"● ":"")+t);
+            b.setOnClickListener(new View.OnClickListener(){public void onClick(View v){switchTab(idx);}});
+            b.setOnLongClickListener(new View.OnLongClickListener(){public boolean onLongClick(View v){closeTab(idx);return true;}});
+            tabBar.addView(b);
+        }
+        Button add=smallBtn("＋ Tab");
+        add.setOnClickListener(new View.OnClickListener(){public void onClick(View v){newTab(null);}});
+        tabBar.addView(add);
+    }
+    private WebView makeWebView(){
+        // Clone settings/clients by creating via ensurePanel's web as template is complex;
+        // new tabs reuse same configuration code path below.
+        WebView w=new WebView(activity);
+        w.setLayerType(View.LAYER_TYPE_HARDWARE,null);
+        w.setInitialScale(0);
+        if (Build.VERSION.SDK_INT >= 26)
+            w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+        WebSettings ws=w.getSettings();
+        ws.setJavaScriptEnabled(true); ws.setDomStorageEnabled(true); ws.setDatabaseEnabled(true);
+        ws.setCacheMode(WebSettings.LOAD_DEFAULT); ws.setLoadsImagesAutomatically(true);
+        ws.setBlockNetworkImage(false); ws.setBlockNetworkLoads(false);
+        ws.setMediaPlaybackRequiresUserGesture(false); ws.setOffscreenPreRaster(true);
+        ws.setJavaScriptCanOpenWindowsAutomatically(true); ws.setTextZoom(100);
+        if (Build.VERSION.SDK_INT >= 26) ws.setSafeBrowsingEnabled(true);
+        ws.setLoadWithOverviewMode(true); ws.setUseWideViewPort(true);
+        ws.setSupportZoom(true); ws.setBuiltInZoomControls(true); ws.setDisplayZoomControls(false);
+        ws.setAllowFileAccess(false); ws.setAllowContentAccess(false);
+        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        ws.setSaveFormData(false);
+        if(desktopMode) ws.setUserAgentString(desktopUA());
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w,true);
+        w.setDownloadListener(new android.webkit.DownloadListener(){
+            public void onDownloadStart(String u,String ua,String cd,String mime,long len){startDownload(u,ua,cd,mime);}});
+        w.setWebChromeClient(new WebChromeClient(){
+            public void onProgressChanged(WebView v,int pr){ if(v==web){progress.setProgress(pr); progress.setVisibility(pr>=100?View.GONE:View.VISIBLE);} }
+            public void onReceivedTitle(WebView v,String t){ refreshTabBar(); if(v==web&&t!=null) statusView.setText(t); }
+        });
+        w.setWebViewClient(new WebViewClient(){
+            public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest req){
+                String u=req.getUrl().toString();
+                if(u.startsWith("http://")||u.startsWith("https://")) return false;
+                Toast.makeText(activity,"⚠️ এই link app-এ খুলবে না",Toast.LENGTH_SHORT).show(); return true; }
+            public void onPageStarted(WebView v,String url,android.graphics.Bitmap f){ if(v==web){pageLoading=true; urlView.setText(url==null?"":url);} }
+            public void onPageFinished(WebView v,String url){
+                if(url!=null&&url.startsWith("http")&&!visited.contains(url)){visited.add(0,url); if(visited.size()>50)visited.remove(visited.size()-1);}
+                refreshTabBar();
+                try{ v.evaluateJavascript(KEEP_ALIVE_JS,null);
+                     v.evaluateJavascript("window.__chatmKeepAlive=true;'ok'",null);
+                     v.evaluateJavascript(FIT_JS,null); }catch(Exception ignored){}
+                if(v==web){pageLoading=false; urlView.setText(url==null?"":url); finishLoad();} }
+            public void onReceivedError(WebView v,WebResourceRequest req,WebResourceError err){ if(v==web&&req.isForMainFrame()){pageLoading=false; finishLoad();} }
+            public void onReceivedSslError(WebView v,SslErrorHandler h,SslError e){ h.cancel(); if(v==web){pageLoading=false; finishLoad();} }
+        });
+        w.setOnTouchListener(new View.OnTouchListener(){public boolean onTouch(View v,MotionEvent e){return minimized?false:!userControl;}});
+        return w;
+    }
+    public void newTab(String url){
+        ensurePanel();
+        WebView w=makeWebView(); tabs.add(w); switchTab(tabs.size()-1);
+        if(url!=null&&!url.isEmpty()){ pageLoading=true; w.loadUrl(normalizeUrl(url)); }
+        else w.loadDataWithBaseURL(null,"<html><body style='background:#120E2A;color:#F1EFFF;font-family:sans-serif;padding:24px'><h3>🌐 নতুন Tab</h3><p>উপরে URL/search লিখো, বা AI-কে বলো।</p></body></html>","text/html","UTF-8",null);
+    }
+    private void switchTab(int idx){
+        if(idx<0||idx>=tabs.size()) return;
+        activeTab=idx; web=tabs.get(idx);
+        for(WebView w: tabs){
+            if(w.getParent()==null){
+                w.setLayoutParams(new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+                webWrap.addView(w);
+            }
+            // Background tabs stay VISIBLE (transparent) so media keeps playing.
+            w.setVisibility(View.VISIBLE);
+            w.setAlpha(w==web?1f:0f);
+        }
+        web.bringToFront();
+        fitPage();
+        if(urlView!=null) urlView.setText(web.getUrl()==null?"":web.getUrl());
+        refreshTabBar();
+    }
+    private void closeTab(int idx){
+        if(tabs.size()<=1){ closePanel(); return; }
+        WebView w=tabs.remove(idx); w.stopLoading(); w.destroy();
+        switchTab(Math.max(0,Math.min(activeTab,tabs.size()-1)));
+    }
+    private String desktopUA(){ return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"; }
+    private void toggleDesktop(){
+        desktopMode=!desktopMode;
+        for(WebView w:tabs) w.getSettings().setUserAgentString(desktopMode?desktopUA():null);
+        if(desktopBtn!=null) desktopBtn.setText(desktopMode?"📱":"🖥");
+        Toast.makeText(activity,desktopMode?"Desktop mode":"Mobile mode",Toast.LENGTH_SHORT).show();
+        web.reload();
+    }
+    private void findInPage(){
+        final EditText in=new EditText(activity); in.setHint("খুঁজো…");
+        new AlertDialog.Builder(activity).setTitle("🔍 Page-এ খুঁজো").setView(in)
+          .setPositiveButton("খুঁজো",new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){
+              web.setFindListener(new WebView.FindListener(){public void onFindResultReceived(int active,int total,boolean done){
+                  if(done) Toast.makeText(activity,total+"টা পাওয়া গেছে",Toast.LENGTH_SHORT).show(); }});
+              web.findAllAsync(in.getText().toString()); }})
+          .setNeutralButton("পরেরটা",new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){web.findNext(true);}})
+          .setNegativeButton("বন্ধ",null).show();
+    }
+    private void showVisited(){
+        if(visited.isEmpty()){ Toast.makeText(activity,"History নেই",Toast.LENGTH_SHORT).show(); return; }
+        final String[] items=visited.toArray(new String[0]);
+        new AlertDialog.Builder(activity).setTitle("🕘 History")
+          .setItems(items,new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){ setUserControl(false); web.loadUrl(items[w]); }})
+          .setNegativeButton("বন্ধ",null).show();
+    }
+    private void startDownload(String url,String ua,String cd,String mime){
+        try{
+            DownloadManager.Request r=new DownloadManager.Request(Uri.parse(url));
+            r.setMimeType(mime); r.addRequestHeader("User-Agent",ua);
+            String cookie=CookieManager.getInstance().getCookie(url);
+            if(cookie!=null) r.addRequestHeader("Cookie",cookie);
+            r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            String name=android.webkit.URLUtil.guessFileName(url,cd,mime);
+            r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS,name);
+            DownloadManager dm=(DownloadManager)activity.getSystemService(Context.DOWNLOAD_SERVICE);
+            dm.enqueue(r);
+            Toast.makeText(activity,"⬇️ Download হচ্ছে: "+name,Toast.LENGTH_LONG).show();
+        }catch(Exception e){ Toast.makeText(activity,"Download হলো না",Toast.LENGTH_SHORT).show(); }
+    }
+    private void screenshot(){
+        try{
+            android.graphics.Bitmap bmp=android.graphics.Bitmap.createBitmap(
+                Math.max(1,web.getWidth()),Math.max(1,web.getHeight()),android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c=new android.graphics.Canvas(bmp); web.draw(c);
+            String name="chatm-"+System.currentTimeMillis()+".png";
+            if(Build.VERSION.SDK_INT>=29){
+                android.content.ContentValues cv=new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,name);
+                cv.put(android.provider.MediaStore.Images.Media.MIME_TYPE,"image/png");
+                cv.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,Environment.DIRECTORY_PICTURES+"/ChatM");
+                Uri uri=activity.getContentResolver().insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,cv);
+                java.io.OutputStream out=activity.getContentResolver().openOutputStream(uri);
+                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out); out.close();
+            } else {
+                java.io.File dir=new java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),"ChatM");
+                dir.mkdirs(); java.io.FileOutputStream out=new java.io.FileOutputStream(new java.io.File(dir,name));
+                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out); out.close();
+            }
+            Toast.makeText(activity,"📷 Screenshot save হয়েছে (Pictures/ChatM)",Toast.LENGTH_LONG).show();
+        }catch(Exception e){ Toast.makeText(activity,"Screenshot হলো না",Toast.LENGTH_SHORT).show(); }
+    }
+    private void setUserControl(boolean user){
+        userControl=user;
+        if(modeBtn!=null) modeBtn.setText(user?"🤖 Auto":"✋ আমি control নেব");
+        if(statusView!=null) statusView.setText(user
+            ?"✋ তুমি control-এ আছো — AI থেমে আছে"
+            :"🤖 Auto — AI নিজে browse করছে");
+    }
+    private void toggleFullscreen(){
+        if(panelWrap==null) return;
+        FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)panelWrap.getLayoutParams();
+        if(!fullscreen){
+            savedW=lp.width; savedH=lp.height; savedX=lp.leftMargin; savedY=lp.topMargin;
+            lp.width=ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.height=ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.gravity=Gravity.TOP|Gravity.START;
+            lp.setMargins(0,0,0,0); fullscreen=true;
+            if(fullBtn!=null) fullBtn.setText("🗗");
+        } else {
+            lp.width=savedW>0?savedW:dp(320); lp.height=savedH>0?savedH:dp(420);
+            lp.gravity=Gravity.TOP|Gravity.START;
+            lp.setMargins(savedX,savedY,dp(8),dp(8)); fullscreen=false;
+            if(fullBtn!=null) fullBtn.setText("⛶");
+        }
+        panelWrap.setLayoutParams(lp);
+        handler.postDelayed(new Runnable(){public void run(){fitPage();}},120);
+    }
+    private void makeDraggable(View handle){
+        handle.setOnTouchListener(new View.OnTouchListener(){
+            float dx,dy; int startX,startY;
+            public boolean onTouch(View v, MotionEvent e){
+                if(fullscreen||panelWrap==null) return false;
+                FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)panelWrap.getLayoutParams();
+                if(e.getAction()==MotionEvent.ACTION_DOWN){
+                    dx=e.getRawX(); dy=e.getRawY();
+                    // convert END gravity to START for free movement
+                    lp.gravity=Gravity.TOP|Gravity.START;
+                    startX=panelWrap.getLeft(); startY=panelWrap.getTop();
+                    lp.leftMargin=startX; lp.topMargin=startY; lp.rightMargin=0;
+                    panelWrap.setLayoutParams(lp); return true;
+                } else if(e.getAction()==MotionEvent.ACTION_MOVE){
+                    int sw=activity.getResources().getDisplayMetrics().widthPixels;
+                    int sh=activity.getResources().getDisplayMetrics().heightPixels;
+                    lp.leftMargin=Math.max(0,Math.min(sw-dp(80),startX+(int)(e.getRawX()-dx)));
+                    lp.topMargin=Math.max(0,Math.min(sh-dp(80),startY+(int)(e.getRawY()-dy)));
+                    panelWrap.setLayoutParams(lp); return true;
+                }
+                return true;
+            }});
+    }
+    private void makeResizable(View grip){
+        grip.setOnTouchListener(new View.OnTouchListener(){
+            float dx,dy; int startW,startH;
+            public boolean onTouch(View v, MotionEvent e){
+                if(fullscreen||panelWrap==null) return false;
+                FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)panelWrap.getLayoutParams();
+                if(e.getAction()==MotionEvent.ACTION_DOWN){
+                    dx=e.getRawX(); dy=e.getRawY(); startW=panelWrap.getWidth(); startH=panelWrap.getHeight();
+                    lp.gravity=Gravity.TOP|Gravity.START;
+                    lp.leftMargin=panelWrap.getLeft(); lp.topMargin=panelWrap.getTop(); lp.rightMargin=0;
+                    return true;
+                } else if(e.getAction()==MotionEvent.ACTION_MOVE){
+                    int sw=activity.getResources().getDisplayMetrics().widthPixels;
+                    int sh=activity.getResources().getDisplayMetrics().heightPixels;
+                    lp.width=Math.max(dp(220),Math.min(sw-lp.leftMargin,startW+(int)(e.getRawX()-dx)));
+                    lp.height=Math.max(dp(240),Math.min(sh-lp.topMargin,startH+(int)(e.getRawY()-dy)));
+                    panelWrap.setLayoutParams(lp); fitPage(); return true;
+                } else if(e.getAction()==MotionEvent.ACTION_UP
+                        || e.getAction()==MotionEvent.ACTION_CANCEL){
+                    fitPage(); return true;
+                }
+                return true;
+            }});
+    }
+    private void makeBubbleDraggable(final View b){
+        b.setOnTouchListener(new View.OnTouchListener(){
+            float dx,dy; int startX,startY; boolean moved;
+            public boolean onTouch(View v, MotionEvent e){
+                FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)b.getLayoutParams();
+                if(e.getAction()==MotionEvent.ACTION_DOWN){
+                    dx=e.getRawX(); dy=e.getRawY(); moved=false;
+                    startX=b.getLeft(); startY=b.getTop();
+                    lp.gravity=Gravity.TOP|Gravity.START;
+                    lp.leftMargin=startX; lp.topMargin=startY; lp.rightMargin=0;
+                    b.setLayoutParams(lp); return true;
+                } else if(e.getAction()==MotionEvent.ACTION_MOVE){
+                    float mx=e.getRawX()-dx, my=e.getRawY()-dy;
+                    if(Math.abs(mx)>dp(8)||Math.abs(my)>dp(8)) moved=true;
+                    if(moved){
+                        int sw=activity.getResources().getDisplayMetrics().widthPixels;
+                        int sh=activity.getResources().getDisplayMetrics().heightPixels;
+                        lp.leftMargin=Math.max(0,Math.min(sw-b.getWidth(),startX+(int)mx));
+                        lp.topMargin=Math.max(dp(40),Math.min(sh-b.getHeight()-dp(6),startY+(int)my));
+                        if(closeZone!=null){ closeZone.setVisibility(lp.topMargin>sh*0.55f?View.VISIBLE:View.GONE); closeZone.setScaleX(lp.topMargin>sh-dp(150)?1.15f:1f); closeZone.setScaleY(lp.topMargin>sh-dp(150)?1.15f:1f); }
+                        b.setLayoutParams(lp);
+                    }
+                    return true;
+                } else if(e.getAction()==MotionEvent.ACTION_UP || e.getAction()==MotionEvent.ACTION_CANCEL){
+                    int sh2=activity.getResources().getDisplayMetrics().heightPixels;
+                    if(closeZone!=null) closeZone.setVisibility(View.GONE);
+                    if(moved && lp.topMargin>sh2-dp(150)){ closePanel(); Toast.makeText(activity,"Browser বন্ধ হয়েছে",Toast.LENGTH_SHORT).show(); }
+                    else if(!moved){ restore(); }
+                    else {
+                        // snap to nearest side edge
+                        int sw=activity.getResources().getDisplayMetrics().widthPixels;
+                        lp.leftMargin = (lp.leftMargin + b.getWidth()/2 < sw/2)
+                                ? dp(6) : sw - b.getWidth() - dp(6);
+                        b.setLayoutParams(lp);
+                    }
+                    return true;
+                }
+                return true;
+            }});
+    }
     public void closePanel() {
+        minimized=false;
+        if(panelWrap!=null){ panelWrap.setAlpha(1f); panelWrap.setScaleX(1f); panelWrap.setScaleY(1f); }
+        if (bubble != null) bubble.setVisibility(View.GONE);
+        if (closeZone != null) closeZone.setVisibility(View.GONE);
         if (overlay != null) overlay.setVisibility(View.GONE);
+        setKeepAlive(false);
+        BrowserService.stop(activity);
         if (web != null) { web.stopLoading(); web.loadUrl("about:blank"); }
         pageLoading = false;
     }
@@ -260,7 +724,7 @@ public class BrowserTool {
         loadToken++;
         handler.postDelayed(new Runnable() {
             public void run() { snapshot(cb); }
-        }, 600);
+        }, 250);
     }
 
     private void waitLoadThen(final Callback cb, int timeoutMs) {
@@ -304,7 +768,19 @@ public class BrowserTool {
                 cb.done(o); return;
             }
             showPanel();
-            if ("browser_open".equals(name)) {
+            if (userControl) {
+                // User asked AI in chat to act/search: switch back to Auto
+                // and do it, instead of refusing while in manual control.
+                setUserControl(false);
+                statusView.setText("🤖 Auto — AI নিজে browse করছে");
+            }
+            if ("browser_new_tab".equals(name)) {
+                newTab(args.optString("url",""));
+                waitLoadThen(cb, 15000);
+            } else if ("browser_forward".equals(name)) {
+                if (web.canGoForward()) { pageLoading=true; web.goForward(); waitLoadThen(cb,10000); }
+                else snapshot(cb);
+            } else if ("browser_open".equals(name)) {
                 String url = normalizeUrl(args.optString("url", ""));
                 if (!(url.startsWith("https://") || url.startsWith("http://"))) {
                     cb.done(err("শুধু http/https link খোলা যাবে")); return;
@@ -344,7 +820,7 @@ public class BrowserTool {
             public void onReceiveValue(String value) {
                 JSONObject r = parseJs(value);
                 if (r != null && r.optBoolean("needsUser", false)) {
-                    statusView.setText("⚠️ তুমি নিজে করো — login / CAPTCHA / password");
+                    setUserControl(true); statusView.setText("⚠️ তুমি নিজে করো — login / CAPTCHA / password");
                     r = wrap(r);
                     cb.done(r); return;
                 }
@@ -357,7 +833,7 @@ public class BrowserTool {
                         if (pageLoading) waitLoadThen(cb, 12000);
                         else snapshot(cb);
                     }
-                }, 900);
+                }, 400);
             }
         });
     }
@@ -468,7 +944,7 @@ public class BrowserTool {
         "(function(){try{"
         + "var sel='a,button,input,textarea,select,[role=button],[contenteditable=true]';"
         + "var all=document.querySelectorAll(sel);var els=[];var items=[];"
-        + "for(var i=0;i<all.length&&items.length<80;i++){var e=all[i];"
+        + "for(var i=0;i<all.length&&items.length<50;i++){var e=all[i];"
         + "var r=e.getBoundingClientRect();"
         + "if(r.width===0&&r.height===0)continue;"
         + "var tag=e.tagName.toLowerCase();"
@@ -484,7 +960,7 @@ public class BrowserTool {
         + "window.__chatmEls=els;"
         + "var bodyText=(document.body?document.body.innerText:'')||'';"
         + "return JSON.stringify({status:'success',url:location.href,title:document.title,"
-        + "text:bodyText.replace(/\\n{3,}/g,'\\n\\n').slice(0,8000),elements:items});"
+        + "text:bodyText.replace(/\\n{3,}/g,'\\n\\n').slice(0,5000),elements:items});"
         + "}catch(err){return JSON.stringify({status:'error',error:''+err});}})()";
 
     /** Gemini function declarations for browser tools. */
@@ -509,6 +985,10 @@ public class BrowserTool {
             "Scroll the browser page up or down, then read it.",
             props(new String[][]{{"direction", "string", "down or up"}, {"amount", "integer", "Pixels, default 700"}}, new String[]{})));
         d.put(decl("browser_back", "Go back in the browser, then read the page.",
+            props(new String[][]{}, new String[]{})));
+        d.put(decl("browser_new_tab", "Open a new browser tab, optionally with URL. Tabs are visible to user; long-press tab chip closes it.",
+            props(new String[][]{{"url", "string", "Optional URL"}}, new String[]{})));
+        d.put(decl("browser_forward", "Go forward in browser history, then read page.",
             props(new String[][]{}, new String[]{})));
         d.put(decl("browser_close", "Close/hide the browser panel.",
             props(new String[][]{}, new String[]{})));
