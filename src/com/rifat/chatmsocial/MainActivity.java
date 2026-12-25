@@ -125,7 +125,8 @@ public class MainActivity extends Activity {
     private final Map<String, Bitmap> thumbCache = new HashMap<String, Bitmap>();
 
     // Chat screen state
-    private String currentPlatform; // null = All Management
+    private String currentPlatform; // null = Chat (all)
+    private BrowserTool browserTool;
     private LinearLayout chatList;
     private ScrollView chatScroll;
     private EditText chatInput;
@@ -233,7 +234,9 @@ public class MainActivity extends Activity {
     public void onBackPressed() { handleBack(); }
 
     private void handleBack() {
-        if ("chat".equals(currentScreen)) {
+        if (browserTool != null && browserTool.hideIfVisible()) {
+            return;
+        } else if ("chat".equals(currentScreen)) {
             stopVoice();
             showHome();
         } else if ("composer".equals(currentScreen)) {
@@ -632,17 +635,29 @@ public class MainActivity extends Activity {
         root.addView(dashboardStats());
         root.addView(quickActions());
 
-        // All Management card
-        LinearLayout all = new LinearLayout(this);
-        all.setOrientation(LinearLayout.VERTICAL);
-        all.setBackground(gradient(0xFF7C3AED, 0xFFDB2777, dp(20)));
-        all.setPadding(dp(20), dp(20), dp(20), dp(20));
-        LinearLayout.LayoutParams allLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        allLp.setMargins(0, dp(6), 0, dp(14));
-        all.setLayoutParams(allLp);
-        all.addView(text("🌐  All Management", 24, LIGHT_TEXT, true));
-        all.addView(text("সব প্ল্যাটফর্ম একসঙ্গে chat করে manage করো", 15, 0xF2EDE9FF, false));
+        // Chat card (v3.9): compact like platform cards, all kinds of chat.
+        LinearLayout all = card();
+        LinearLayout allRow = new LinearLayout(this);
+        allRow.setOrientation(LinearLayout.HORIZONTAL);
+        allRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView allIcon = text("💬", 20, LIGHT_TEXT, true);
+        allIcon.setGravity(Gravity.CENTER);
+        GradientDrawable allIconBg = new GradientDrawable();
+        allIconBg.setShape(GradientDrawable.OVAL);
+        allIconBg.setColors(new int[]{0xFF7C3AED, 0xFFDB2777});
+        allIconBg.setOrientation(GradientDrawable.Orientation.TL_BR);
+        allIcon.setBackground(allIconBg);
+        allIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
+        allRow.addView(allIcon);
+        LinearLayout allMid = new LinearLayout(this);
+        allMid.setOrientation(LinearLayout.VERTICAL);
+        allMid.setPadding(dp(14), 0, dp(8), 0);
+        allMid.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        allMid.addView(text("Chat", 20, LIGHT_TEXT, true));
+        allMid.addView(text("সব chat · সব প্ল্যাটফর্ম · browser", 14, 0xFFB8B2D9, false));
+        allRow.addView(allMid);
+        all.addView(allRow);
         all.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { showChat(null); }
         });
@@ -1007,7 +1022,7 @@ public class MainActivity extends Activity {
         root.addView(privacyCard());
         root.addView(sectionHeader("About"));
         LinearLayout about = compactCard();
-        about.addView(text("ChatM Social  v3.8", 15, LIGHT_TEXT, true));
+        about.addView(text("ChatM Social  v3.9", 15, LIGHT_TEXT, true));
         about.addView(text(mcpConnected() ? "✅ Connect হয়েছে" : "○ Disconnect হয়েছে",
                 13, 0xFFB8B2D9, false));
         root.addView(about);
@@ -3682,13 +3697,22 @@ public class MainActivity extends Activity {
             public void onClick(View v) { showHome(); }
         });
         topRow.addView(back);
-        TextView title = text(platform == null ? "🌐 All Management" : platform + " Chat",
+        TextView title = text(platform == null ? "💬 Chat" : platform + " Chat",
                 22, LIGHT_TEXT, true);
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         topRow.addView(title);
+        Button browserBtn = new Button(this);
+        browserBtn.setText("🌐");
+        browserBtn.setTextSize(16);
+        browserBtn.setBackgroundColor(Color.TRANSPARENT);
+        browserBtn.setPadding(dp(6), 0, dp(6), 0);
+        browserBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { browser().showPanel(); }
+        });
+        topRow.addView(browserBtn);
         if (mcpConnected()) {
             TextView mcpPill = text("● MCP", 13, 0xFF4ADE80, true);
             GradientDrawable mcpBg = new GradientDrawable();
@@ -3731,7 +3755,7 @@ public class MainActivity extends Activity {
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
         String[] chipLabels = platform == null
-                ? new String[]{"সবখানে post করো", "Weekly report", "Best time?", "Action plan (JSON)"}
+                ? new String[]{"যেকোনো chat", "সবখানে post করো", "🌐 Website খোলো", "Weekly report"}
                 : "Messenger".equals(platform)
                 ? new String[]{"Message দেখাও", "Message-এর reply দাও", "Unread message"}
                 : new String[]{"Post করো", "Analytics দেখাও", "Comment reply", "Profile বদলাও"};
@@ -3825,7 +3849,7 @@ public class MainActivity extends Activity {
         if (chatList.getChildCount() == 0) {
             addBubble("আসসালামু আলাইকুম! আমি তোমার AI agent। "
                     + (platform == null
-                        ? "সব প্ল্যাটফর্ম নিয়ে কী করতে চাও বলো।"
+                        ? "যেকোনো chat, সব প্ল্যাটফর্ম manage, বা browser-এ website — কী করতে চাও বলো।"
                         : platform + " নিয়ে কী করতে চাও বলো।")
                     + "\n\n💡 যেকোনো message-এ long-press করলে কপি / এডিট / ডিলিট পাবে। 🎤 একবার চাপ দিলে voice চলতেই থাকবে, আবার চাপ দিলে বন্ধ।"
                     + (mcpConnected()
@@ -3891,7 +3915,9 @@ public class MainActivity extends Activity {
             return;
         }
         String prompt;
-        if (label.contains("সবখানে")) prompt = "একটা post সব প্ল্যাটফর্মে দিতে চাই, text টা হলো: ";
+        if (label.contains("যেকোনো")) prompt = "";
+        else if (label.contains("Website")) prompt = "Browser-এ এই website খোলো: ";
+        else if (label.contains("সবখানে")) prompt = "একটা post সব প্ল্যাটফর্মে দিতে চাই, text টা হলো: ";
         else if (label.contains("Weekly")) prompt = "সব প্ল্যাটফর্মের weekly report দাও";
         else if (label.contains("Best time")) prompt = "কোন প্ল্যাটফর্মে কখন post করলে best হবে?";
         else if (label.contains("Post")) prompt = "একটা post করতে চাই, text টা হলো: ";
@@ -4182,9 +4208,8 @@ public class MainActivity extends Activity {
                     }
                     JSONArray tools = null;
                     if (!jsonMode) {
-                        tools = mcpOn
-                                ? Tools.mcpDeclarations(mcpToolsCache, grounding)
-                                : (grounding ? Tools.mcpDeclarations(null, true) : null);
+                        tools = Tools.mcpDeclarations(
+                                mcpOn ? mcpToolsCache : null, grounding);
                     }
                     GeminiClient client = new GeminiClient(model,
                             prefs.getString("last_working_model", ""));
@@ -4426,7 +4451,7 @@ public class MainActivity extends Activity {
             return;
         }
         setHeaderStatus("Action তৈরি হয়েছে", false);
-        if (depth >= 3) {
+        if (depth >= 8) {
             addBubble("⚠️ অনেকগুলো action হয়ে গেছে, এখানেই থামলাম।", false);
             return;
         }
@@ -4435,7 +4460,11 @@ public class MainActivity extends Activity {
         boolean requireApproval = prefs.getBoolean("require_approval", true);
         for (final JSONObject call : calls) {
             String original = Tools.originalName(mcpToolsCache, call.optString("name"));
-            if (requireApproval || Tools.isWriteTool(original)) {
+            boolean browserCall = BrowserTool.isBrowserTool(original);
+            boolean needApproval = browserCall
+                    ? BrowserTool.needsApproval(original, call.optJSONObject("args"))
+                    : (requireApproval || Tools.isWriteTool(original));
+            if (needApproval) {
                 showActionCard(call, new ActionDecision() {
                     public void decided(boolean approved) {
                         resolveCall(call, approved, responses, remaining, depth, histKey, gen);
@@ -4452,6 +4481,7 @@ public class MainActivity extends Activity {
     /** Friendly Bengali title + icon for an MCP tool action. */
     private String[] actionTitleFor(String name) {
         String n = name == null ? "" : name.toLowerCase();
+        if (n.startsWith("browser_")) return new String[]{"🌐", "Browser-এ submit করবে"};
         if (n.contains("publish_now")) return new String[]{"🚀", "এখনই publish করবে"};
         if (n.contains("publish")) return new String[]{"📤", "Post publish করবে"};
         if (n.contains("delete_post")) return new String[]{"🗑️", "Post delete করবে"};
@@ -4695,6 +4725,11 @@ public class MainActivity extends Activity {
         scrollChatToBottom();
     }
 
+    private BrowserTool browser() {
+        if (browserTool == null) browserTool = new BrowserTool(this);
+        return browserTool;
+    }
+
     private void resolveCall(final JSONObject call, boolean approved,
                              final JSONArray responses, final int[] remaining,
                              final int depth, final String histKey, final int gen) {
@@ -4711,6 +4746,39 @@ public class MainActivity extends Activity {
             addBubble("❌ " + name + " বাতিল করা হয়েছে।", false);
             setHeaderStatus("", false);
             finishResolve(responses, remaining, depth, histKey, gen);
+            return;
+        }
+        if (BrowserTool.isBrowserTool(name)) {
+            setHeaderStatus("🌐 Browser চলছে…", true);
+            browser().execute(name, args, new BrowserTool.Callback() {
+                public void done(final JSONObject result) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            String st = result.optString("status", "");
+                            if ("needs_user".equals(st)) {
+                                addBubble("🌐 তুমি নিজে browser-এ এই ধাপটা করো "
+                                        + "(login / CAPTCHA / password), তারপর বলো।", false);
+                                setHeaderStatus("তোমার অপেক্ষায়", false);
+                            } else if ("error".equals(st)) {
+                                addBubble("❌ Browser: " + result.optString("error", ""), false);
+                                setHeaderStatus("সমস্যা হয়েছে", false);
+                            } else {
+                                String t = result.optString("title", "");
+                                addBubble("🌐 " + (t.isEmpty() ? "Browser" : t), false);
+                                setHeaderStatus("Browser হয়ে গেছে", false);
+                            }
+                            scrollChatToBottom();
+                            try {
+                                JSONObject r = new JSONObject(result.toString());
+                                if (r.optString("text", "").length() > 8000)
+                                    r.put("text", r.optString("text").substring(0, 8000));
+                                addFunctionResponse(responses, geminiName, r);
+                            } catch (Exception ignored) {}
+                            finishResolve(responses, remaining, depth, histKey, gen);
+                        }
+                    });
+                }
+            });
             return;
         }
         if (!mcpConnected()) {
