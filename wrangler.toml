@@ -1,0 +1,26 @@
+# ChatM Social — Gemini proxy (Cloudflare Worker)
+# Deploy: npx wrangler deploy
+# Secret বসানো (code-এ কখনো key লিখবে না):
+#   npx wrangler secret put GEMINI_API_KEY
+#   npx wrangler secret put APP_TOKEN
+
+name = "chatm-server"
+main = "worker.js"
+compatibility_date = "2026-12-25"
+workers_dev = true
+
+[vars]
+# প্রতি IP প্রতিদিন কতবার AI ডাকতে পারবে (Asia/Dhaka তারিখ অনুযায়ী)
+DAILY_LIMIT_PER_IP = "100"
+# একটা request সর্বোচ্চ কত বড় হতে পারবে (bytes); ছবি সহ প্রায় 8 MB
+MAX_BODY_BYTES = "8388608"
+# Browser থেকে ডাকলে কোন origin চলবে; Android app-এর জন্য "*" ঠিক আছে,
+# কারণ আসল check হলো X-App-Token + daily limit।
+ALLOWED_ORIGIN = "*"
+
+# Daily limit-এর count রাখার জন্য KV namespace লাগবে।
+# প্রথমে বানাও:  npx wrangler kv namespace create RATE_LIMIT_KV
+# তারপর নিচের id-তে আসল id বসিয়ে comment তুলে দাও।
+# [[kv_namespaces]]
+# binding = "RATE_LIMIT_KV"
+# id = "এখানে-kv-namespace-id-বসাও"

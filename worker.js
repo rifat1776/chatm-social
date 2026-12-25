@@ -1,0 +1,352 @@
+/**
+ * ChatM Social — Gemini proxy (Cloudflare Worker)
+ *
+ * উদ্দেশ্য: Gemini API key app-এর ভেতরে না রেখে Cloudflare secret-এ রাখা।
+ * App শুধু এই Worker-কে ডাকবে; Worker secret key দিয়ে Gemini-কে ডাকবে।
+ *
+ * Endpoint:
+ *   GET  /health  -> server ঠিক আছে কিনা (key দেখায় না)
+ *   GET  /models  -> অনুমোদিত model list (X-App-Token লাগবে)
+ *   POST /chat    -> Gemini generateContent / streamGenerateContent proxy
+ *
+ * POST /chat body (app-এর বর্তমান GeminiClient-এর সঙ্গে মিলিয়ে):
+ * {
+ *   "model": "auto" | "gemini-helium" | ...,
+ *   "stream": true,
+ *   "request": {
+ *     "contents": [...],
+ *     "systemInstruction": {...},   // optional
+ *     "tools": [...],               // optional
+ *     "generationConfig": {...}     // optional
+ *   }
+ * }
+ * সুবিধার জন্য "request" ছাড়া সরাসরি contents/systemInstruction/tools/
+ * generationConfig top-level-এ দিলেও চলবে।
+ *
+ * দরকারি secret (wrangler secret put দিয়ে বসাতে হবে):
+ *   GEMINI_API_KEY  — আসল Gemini key, কখনো code/GitHub-এ রাখা যাবে না
+ *   APP_TOKEN       — app থেকে পাঠানো shared token (X-App-Token header)
+ *
+ * সতর্কতা: APP_TOKEN APK-এর ভেতরে থাকলে কেউ বের করে ফেলতে পারে।
+ * তাই আসল সুরক্ষা হলো per-IP daily limit + model allowlist + payload limit।
+ * বেশি user হলে per-user login/token যোগ করতে হবে।
+ */
+
+const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
+
+// ChatM Social-এর Auto router-এর সঙ্গে হুবহু একই chain (GeminiClient.AUTO_CHAIN)
+const AUTO_CHAIN = [
+  "gemini-helium",
+  "gemini-3.5-flash-lite",
+  "gemini-4-hydrogen",
+  "gemini-3.8-flash",
+  "gemini-3.6-flash",
+  "gemini-3.1-flash-lite",
+];
+
+// Settings-এ manually বেছে নেওয়া যায় এমন model-ও allowlist-এ আছে।
+// এর বাইরের কোনো model (custom model সহ) server দিয়ে চলবে না।
+const ALLOWED_MODELS = new Set([
+  ...AUTO_CHAIN,
+  "gemini-4-neon",
+  "gemini-4-carbon",
+]);
+
+const DEFAULT_DAILY_LIMIT = 100; // প্রতি IP, প্রতিদিন (Asia/Dhaka তারিখ অনুযায়ী)
+const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024; // ছবি (base64) সহ request-এর জন্য
+const MAX_OUTPUT_TOKENS_CAP = 4096; // app-এর বর্তমান মানের সঙ্গে মিলিয়ে
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeaders(env) });
+    }
+
+    if (url.pathname === "/health" && request.method === "GET") {
+      return json(env, {
+        ok: true,
+        service: "chatm-server",
+        geminiKeyConfigured: Boolean(env.GEMINI_API_KEY),
+        appTokenConfigured: Boolean(env.APP_TOKEN),
+        rateLimitKvConfigured: Boolean(env.RATE_LIMIT_KV),
+      });
+    }
+
+    if (url.pathname === "/models" && request.method === "GET") {
+      const authError = checkAppToken(request, env);
+      if (authError) return authError;
+      return json(env, {
+        ok: true,
+        autoChain: AUTO_CHAIN,
+        allowedModels: [...ALLOWED_MODELS],
+      });
+    }
+
+    if (url.pathname === "/chat") {
+      if (request.method !== "POST") {
+        return json(env, { ok: false, error: "POST ব্যবহার করো" }, 405);
+      }
+      return handleChat(request, env, ctx);
+    }
+
+    return json(env, { ok: false, error: "এই ঠিকানা নেই" }, 404);
+  },
+};
+
+async function handleChat(request, env, ctx) {
+  if (!env.GEMINI_API_KEY) {
+    return json(env, { ok: false, error: "Server-এ GEMINI_API_KEY বসানো হয়নি" }, 500);
+  }
+
+  const authError = checkAppToken(request, env);
+  if (authError) return authError;
+
+  const maxBody = positiveInt(env.MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES);
+  const declaredLength = Number(request.headers.get("content-length") || 0);
+  if (declaredLength > maxBody) {
+    return json(env, { ok: false, error: "Request অনেক বড়" }, 413);
+  }
+
+  let raw;
+  try {
+    raw = await request.text();
+  } catch {
+    return json(env, { ok: false, error: "Request পড়া যায়নি" }, 400);
+  }
+  if (new TextEncoder().encode(raw).length > maxBody) {
+    return json(env, { ok: false, error: "Request অনেক বড়" }, 413);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    return json(env, { ok: false, error: "JSON ঠিক নেই" }, 400);
+  }
+
+  const modelInput = typeof payload.model === "string" && payload.model.trim()
+    ? payload.model.trim()
+    : "auto";
+  if (modelInput !== "auto" && !ALLOWED_MODELS.has(modelInput)) {
+    return json(env, {
+      ok: false,
+      error: "এই model server-এ অনুমোদিত নয়",
+      allowedModels: [...ALLOWED_MODELS],
+    }, 400);
+  }
+
+  const geminiRequest = buildGeminiRequest(payload);
+  if (!geminiRequest) {
+    return json(env, { ok: false, error: "contents array লাগবে" }, 400);
+  }
+
+  const limit = await consumeDailyQuota(request, env);
+  if (!limit.allowed) {
+    return json(env, {
+      ok: false,
+      error: "আজকের limit শেষ, কাল আবার try করো",
+      limit: limit.limit,
+      used: limit.used,
+      reset: "Asia/Dhaka মধ্যরাতের পর",
+    }, 429, {
+      "x-ratelimit-limit": String(limit.limit),
+      "x-ratelimit-remaining": "0",
+    });
+  }
+
+  const stream = payload.stream === true;
+  const chain = modelInput === "auto" ? AUTO_CHAIN : [modelInput, ...AUTO_CHAIN.filter((m) => m !== modelInput)];
+  const errors = [];
+
+  for (const model of chain) {
+    let upstream;
+    try {
+      upstream = await callGemini(env, model, geminiRequest, stream);
+    } catch (error) {
+      errors.push({ model, error: "network" });
+      continue;
+    }
+
+    if (upstream.ok) {
+      const headers = new Headers(corsHeaders(env));
+      headers.set("x-model-used", model);
+      headers.set("x-ratelimit-limit", String(limit.limit));
+      headers.set("x-ratelimit-remaining", String(Math.max(0, limit.limit - limit.used)));
+      headers.set(
+        "content-type",
+        upstream.headers.get("content-type") || (stream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8"),
+      );
+      headers.set("cache-control", "no-store");
+      // Streaming হলে body সরাসরি pass-through; app আগের মতোই SSE পড়বে।
+      return new Response(upstream.body, { status: upstream.status, headers });
+    }
+
+    const errorText = await upstream.text().catch(() => "");
+    errors.push({ model, status: upstream.status });
+
+    // Key ভুল/permission সমস্যা হলে অন্য model try করে লাভ নেই।
+    if (isKeyError(upstream.status, errorText)) {
+      return json(env, {
+        ok: false,
+        error: "Server-এর Gemini key/permission-এ সমস্যা",
+        status: upstream.status,
+      }, 502);
+    }
+    // 400 সাধারণত request/history সমস্যা; অন্য model-এও একই হবে।
+    // তবে model-specific 400 হলে পরের model কাজ করতে পারে, তাই chain চলবে।
+    if (upstream.status === 401 || upstream.status === 403) break;
+  }
+
+  return json(env, {
+    ok: false,
+    error: "সব মডেলই এখন উত্তর দিতে পারল না, একটু পরে আবার try করো",
+    attempts: errors,
+  }, 503);
+}
+
+function buildGeminiRequest(payload) {
+  const source = payload.request && typeof payload.request === "object"
+    ? payload.request
+    : payload;
+
+  if (!Array.isArray(source.contents) || source.contents.length === 0) return null;
+
+  // শুধু দরকারি field forward করা হয়; অজানা field Gemini-তে যাবে না।
+  const body = { contents: source.contents };
+  if (source.systemInstruction && typeof source.systemInstruction === "object") {
+    body.systemInstruction = source.systemInstruction;
+  }
+  if (Array.isArray(source.tools) && source.tools.length > 0) {
+    body.tools = source.tools;
+  }
+  if (source.toolConfig && typeof source.toolConfig === "object") {
+    body.toolConfig = source.toolConfig;
+  }
+  if (source.safetySettings && Array.isArray(source.safetySettings)) {
+    body.safetySettings = source.safetySettings;
+  }
+
+  const generationConfig = source.generationConfig && typeof source.generationConfig === "object"
+    ? { ...source.generationConfig }
+    : {};
+  const requestedMax = Number(generationConfig.maxOutputTokens);
+  generationConfig.maxOutputTokens = Number.isFinite(requestedMax) && requestedMax > 0
+    ? Math.min(Math.floor(requestedMax), MAX_OUTPUT_TOKENS_CAP)
+    : MAX_OUTPUT_TOKENS_CAP;
+  body.generationConfig = generationConfig;
+  return body;
+}
+
+function callGemini(env, model, body, stream) {
+  const method = stream ? "streamGenerateContent?alt=sse" : "generateContent";
+  return fetch(`${GEMINI_BASE}${encodeURIComponent(model)}:${method}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      accept: stream ? "text/event-stream" : "application/json",
+      "x-goog-api-key": env.GEMINI_API_KEY,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+function checkAppToken(request, env) {
+  if (!env.APP_TOKEN) {
+    return json(env, { ok: false, error: "Server-এ APP_TOKEN বসানো হয়নি" }, 500);
+  }
+  const supplied = request.headers.get("x-app-token") || "";
+  if (!timingSafeEqual(supplied, env.APP_TOKEN)) {
+    return json(env, { ok: false, error: "App token ঠিক নেই" }, 401);
+  }
+  return null;
+}
+
+function timingSafeEqual(a, b) {
+  const left = new TextEncoder().encode(String(a));
+  const right = new TextEncoder().encode(String(b));
+  let diff = left.length ^ right.length;
+  const length = Math.max(left.length, right.length);
+  for (let i = 0; i < length; i++) {
+    diff |= (left[i] || 0) ^ (right[i] || 0);
+  }
+  return diff === 0;
+}
+
+/**
+ * Per-IP daily limit, Cloudflare KV দিয়ে।
+ * KV binding না থাকলে limit কার্যকর হবে না — deploy-এর সময় README অনুযায়ী
+ * RATE_LIMIT_KV namespace বানিয়ে wrangler.toml-এ বসাতে হবে।
+ * নোট: KV eventually consistent, তাই একই মুহূর্তে অনেক request এলে
+ * count সামান্য কম ধরা পড়তে পারে। ছোট app-এর জন্য এটা যথেষ্ট;
+ * কঠোর limit লাগলে Durable Object ব্যবহার করতে হবে।
+ */
+async function consumeDailyQuota(request, env) {
+  const limit = positiveInt(env.DAILY_LIMIT_PER_IP, DEFAULT_DAILY_LIMIT);
+  if (!env.RATE_LIMIT_KV) {
+    return { allowed: true, limit, used: 0, kvMissing: true };
+  }
+
+  const ip = request.headers.get("cf-connecting-ip")
+    || (request.headers.get("x-forwarded-for") || "").split(",")[0].trim()
+    || "unknown";
+  const day = dhakaDateKey(new Date());
+  const key = `chat:${day}:${ip}`;
+
+  const current = Number(await env.RATE_LIMIT_KV.get(key)) || 0;
+  if (current >= limit) {
+    return { allowed: false, limit, used: current };
+  }
+
+  const used = current + 1;
+  // দুই দিন পর নিজে মুছে যাবে, পুরোনো count জমবে না।
+  await env.RATE_LIMIT_KV.put(key, String(used), { expirationTtl: 2 * 24 * 60 * 60 });
+  return { allowed: true, limit, used };
+}
+
+function dhakaDateKey(date) {
+  // en-CA format দেয় YYYY-MM-DD
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Dhaka",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+function isKeyError(status, body) {
+  return (status === 400 || status === 401 || status === 403)
+    && (body.includes("API_KEY_INVALID")
+      || body.includes("API key not valid")
+      || body.includes("API key expired"));
+}
+
+function positiveInt(value, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.floor(number) : fallback;
+}
+
+function corsHeaders(env) {
+  return {
+    // Android app-এর জন্য CORS লাগে না। Browser থেকে test করতে চাইলে
+    // wrangler.toml-এ ALLOWED_ORIGIN বদলে নিজের site বসানো যাবে।
+    "access-control-allow-origin": env.ALLOWED_ORIGIN || "*",
+    "access-control-allow-methods": "GET, POST, OPTIONS",
+    "access-control-allow-headers": "content-type, x-app-token",
+    "access-control-expose-headers": "x-model-used, x-ratelimit-limit, x-ratelimit-remaining",
+    "access-control-max-age": "86400",
+  };
+}
+
+function json(env, data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      ...corsHeaders(env),
+      ...extraHeaders,
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
