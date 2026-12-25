@@ -21,6 +21,6 @@ ALLOWED_ORIGIN = "*"
 # Daily limit-এর count রাখার জন্য KV namespace লাগবে।
 # প্রথমে বানাও:  npx wrangler kv namespace create RATE_LIMIT_KV
 # তারপর নিচের id-তে আসল id বসিয়ে comment তুলে দাও।
-# [[kv_namespaces]]
-# binding = "RATE_LIMIT_KV"
-# id = "এখানে-kv-namespace-id-বসাও"
+[[kv_namespaces]]
+binding = "RATE_LIMIT_KV"
+id = "9e583197beaa4f5ab0f7a2eb12fff7bd"
