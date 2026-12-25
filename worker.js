@@ -25,7 +25,8 @@
  * generationConfig top-level-এ দিলেও চলবে।
  *
  * দরকারি secret (wrangler secret put দিয়ে বসাতে হবে):
- *   GEMINI_API_KEY  — আসল Gemini key, কখনো code/GitHub-এ রাখা যাবে না
+ *   GEMINI_API_KEY, GEMINI_API_KEY_2, gemini_api_key3..7 — আসল Gemini
+ *                     key গুলো, কখনো code/GitHub-এ রাখা যাবে না
  *   APP_TOKEN       — app থেকে পাঠানো shared token (X-App-Token header)
  *
  * সতর্কতা: APP_TOKEN APK-এর ভেতরে থাকলে কেউ বের করে ফেলতে পারে।
@@ -63,6 +64,22 @@ const DEFAULT_DAILY_LIMIT = 100; // প্রতি IP, প্রতিদিন
 const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024; // ছবি (base64) সহ request-এর জন্য
 const MAX_OUTPUT_TOKENS_CAP = 4096; // app-এর বর্তমান মানের সঙ্গে মিলিয়ে
 
+/** সব Gemini key, ক্রম অনুযায়ী: 1, 2, তারপর 3-7।
+ *  Secret নামের দুই রকম লেখাই চলবে: GEMINI_API_KEY_3..7 এবং
+ *  gemini_api_key3..7 (আর GEMINI_API_KEY3..7)। একই key দুই নামে
+ *  থাকলে একবারই try হবে। কোনো key code-এ নেই, সব Cloudflare secret। */
+function geminiKeys(env) {
+  const candidates = [
+    env.GEMINI_API_KEY, env.gemini_api_key,
+    env.GEMINI_API_KEY_2, env.gemini_api_key2, env.GEMINI_API_KEY2,
+  ];
+  for (let i = 3; i <= 7; i++) {
+    candidates.push(env[`GEMINI_API_KEY_${i}`], env[`gemini_api_key${i}`],
+      env[`GEMINI_API_KEY${i}`], env[`gemini_api_key_${i}`]);
+  }
+  return [...new Set(candidates.filter(Boolean))];
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -75,8 +92,8 @@ export default {
       return json(env, {
         ok: true,
         service: "chatm-server",
-        geminiKeyConfigured: Boolean(env.GEMINI_API_KEY || env.GEMINI_API_KEY_2),
-        geminiKeyCount: [env.GEMINI_API_KEY, env.GEMINI_API_KEY_2].filter(Boolean).length,
+        geminiKeyConfigured: geminiKeys(env).length > 0,
+        geminiKeyCount: geminiKeys(env).length,
         appTokenConfigured: Boolean(env.APP_TOKEN),
         rateLimitKvConfigured: Boolean(env.RATE_LIMIT_KV),
         workersAiConfigured: Boolean(env.AI),
@@ -114,7 +131,7 @@ export default {
 };
 
 async function handleChat(request, env, ctx) {
-  if (!env.GEMINI_API_KEY && !env.GEMINI_API_KEY_2 && !env.AI) {
+  if (!geminiKeys(env).length && !env.AI) {
     return json(env, { ok: false, error: "Server-এ GEMINI_API_KEY / Workers AI বসানো হয়নি" }, 500);
   }
 
@@ -184,7 +201,7 @@ async function handleChat(request, env, ctx) {
   const chain = modelInput === "auto" ? AUTO_CHAIN : [modelInput, ...AUTO_CHAIN.filter((m) => m !== modelInput)];
   const errors = [];
 
-  const keys = [env.GEMINI_API_KEY, env.GEMINI_API_KEY_2].filter(Boolean);
+  const keys = geminiKeys(env);
   for (const model of chain) {
    for (let ki=0; ki<keys.length; ki++) {
     let upstream;
@@ -436,9 +453,9 @@ async function handleImage(request, env, ctx) {
   }
   const steps = Math.min(8, Math.max(1,
     positiveInt(payload.steps, 4)));
-  // 1) Gemini Nano Banana 3 first, both keys. Paid-tier/quota failure
+  // 1) Gemini Nano Banana 3 first, all keys (1-7) in order. Paid-tier/quota failure
   //    falls back silently to FLUX below.
-  const imgKeys = [env.GEMINI_API_KEY, env.GEMINI_API_KEY_2].filter(Boolean);
+  const imgKeys = geminiKeys(env);
   for (const key of imgKeys) {
     try {
       const up = await callGemini(key, GEMINI_IMAGE_MODEL, {
