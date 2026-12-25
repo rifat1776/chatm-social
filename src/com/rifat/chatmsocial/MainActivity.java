@@ -1133,6 +1133,17 @@ public class MainActivity extends Activity {
         status.setPadding(0, dp(8), 0, dp(4));
         c.addView(status);
 
+        final ProgressBar dlBar = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        dlBar.setMax(100);
+        dlBar.setProgress(0);
+        dlBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams dlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(10));
+        dlLp.setMargins(0, dp(2), 0, dp(8));
+        dlBar.setLayoutParams(dlLp);
+        c.addView(dlBar);
+
         final Button btn = compactButton(primaryButton("🔄  Checking for update"));
         btn.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1140,23 +1151,36 @@ public class MainActivity extends Activity {
         final String[] pendingUrl = {""};
         final String[] pendingVer = {""};
         final UpdateChecker.Callback cb = new UpdateChecker.Callback() {
+            public void onProgress(int percent, long downloaded, long total) {
+                dlBar.setVisibility(View.VISIBLE);
+                dlBar.setProgress(percent);
+                status.setText("⬇️ Download হচ্ছে… " + percent + "%");
+                btn.setText("⬇️  Downloading… " + percent + "%");
+                btn.setEnabled(false);
+            }
             public void onResult(boolean updateAvailable, String latest,
                                  String apkUrl, String message) {
                 status.setText(message);
                 if (updateAvailable && apkUrl != null && !apkUrl.isEmpty()
                         && message.startsWith("🎉")) {
+                    dlBar.setVisibility(View.GONE);
                     pendingUrl[0] = apkUrl;
                     pendingVer[0] = latest;
                     btn.setText("⬇️  Update download করো (v" + latest + ")");
                     btn.setEnabled(true);
-                } else if (message.startsWith("⬇️")
-                        || message.startsWith("📦")) {
+                } else if (message.startsWith("⬇️")) {
+                    dlBar.setVisibility(View.VISIBLE);
+                    btn.setText("⬇️  Downloading… 0%");
+                    btn.setEnabled(false);
+                } else if (message.startsWith("📦")) {
+                    dlBar.setProgress(100);
+                    dlBar.setVisibility(View.VISIBLE);
+                    pendingUrl[0] = "";
                     btn.setText("🔄  Checking for update");
                     btn.setEnabled(true);
-                    if (message.startsWith("📦")) {
-                        pendingUrl[0] = "";
-                    }
                 } else {
+                    dlBar.setVisibility(View.GONE);
+                    dlBar.setProgress(0);
                     btn.setText("🔄  Checking for update");
                     btn.setEnabled(true);
                 }

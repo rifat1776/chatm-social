@@ -38,6 +38,8 @@ public class UpdateChecker {
     public interface Callback {
         void onResult(boolean updateAvailable, String latestVersion,
                       String apkUrl, String message);
+        /** Download progress: percent 0-100, bytes so far / total (-1 unknown). */
+        void onProgress(int percent, long downloadedBytes, long totalBytes);
     }
 
     public static String currentVersion(Context ctx) {
@@ -173,7 +175,54 @@ public class UpdateChecker {
         final DownloadManager dm = (DownloadManager)
                 activity.getSystemService(Context.DOWNLOAD_SERVICE);
         final long downloadId = dm.enqueue(req);
-        cb.onResult(false, version, apkUrl, "⬇️ Download হচ্ছে…");
+        final boolean[] finished = {false};
+        cb.onProgress(0, 0, -1);
+        cb.onResult(false, version, apkUrl, "⬇️ Download হচ্ছে… 0%");
+        // Poll DownloadManager for percent progress (bytes/total).
+        new Thread(new Runnable() {
+            public void run() {
+                int lastPercent = -1;
+                while (!finished[0]) {
+                    try { Thread.sleep(350); } catch (Exception ignored) { }
+                    if (finished[0]) break;
+                    Cursor c = null;
+                    try {
+                        c = dm.query(new DownloadManager.Query()
+                                .setFilterById(downloadId));
+                        if (c == null || !c.moveToFirst()) continue;
+                        int status = c.getInt(c.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_STATUS));
+                        final long done = c.getLong(c.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                        final long total = c.getLong(c.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                        if (status == DownloadManager.STATUS_SUCCESSFUL
+                                || status == DownloadManager.STATUS_FAILED) {
+                            break;
+                        }
+                        if (total > 0) {
+                            int pct = (int) Math.min(99,
+                                    Math.max(0, done * 100 / total));
+                            if (pct != lastPercent) {
+                                lastPercent = pct;
+                                final int fPct = pct;
+                                activity.runOnUiThread(new Runnable() {
+                                    public void run() {
+                                        if (!finished[0]
+                                                && !activity.isFinishing()) {
+                                            cb.onProgress(fPct, done, total);
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (c != null) c.close();
+                    }
+                }
+            }
+        }).start();
 
         BroadcastReceiver receiver = new BroadcastReceiver() {
             @Override
@@ -181,6 +230,7 @@ public class UpdateChecker {
                 long id = intent.getLongExtra(
                         DownloadManager.EXTRA_DOWNLOAD_ID, -1);
                 if (id != downloadId) return;
+                finished[0] = true;
                 try { activity.unregisterReceiver(this); }
                 catch (Exception ignored) { }
                 boolean ok = false;
@@ -193,9 +243,10 @@ public class UpdateChecker {
                     c.close();
                 }
                 if (ok && outFile.exists()) {
+                    cb.onProgress(100, outFile.length(), outFile.length());
                     installApk(activity, outFile);
                     cb.onResult(true, version, apkUrl,
-                            "📦 Download শেষ — Install চাপ দাও");
+                            "📦 Download শেষ (100%) — Install চাপ দাও");
                 } else {
                     cb.onResult(false, version, apkUrl,
                             "❌ Download হয়নি — আবার try করো");

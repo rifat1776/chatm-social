@@ -84,6 +84,8 @@ public class Tools {
      * prioritized by usefulness keywords, capped at MAX_DECLARATIONS.
      */
     public static JSONArray mcpDeclarations(JSONArray mcpTools, boolean grounding) throws Exception {
+        int key = (mcpTools==null?0:mcpTools.toString().hashCode())*31+(grounding?1:0);
+        if (declCache != null && key == declCacheKey) return declCache;
         JSONArray decls = new JSONArray();
         if (mcpTools != null) {
             List<JSONObject> ranked = new ArrayList<JSONObject>();
@@ -117,6 +119,8 @@ public class Tools {
                 decls.put(fn);
             }
         }
+        JSONArray browserDecls = BrowserTool.declarations();
+        for (int i = 0; i < browserDecls.length(); i++) decls.put(browserDecls.opt(i));
         JSONArray tools = new JSONArray();
         if (decls.length() > 0) {
             JSONObject toolObj = new JSONObject();
@@ -128,6 +132,7 @@ public class Tools {
             search.put("google_search", new JSONObject());
             tools.put(search);
         }
+        declCache = tools; declCacheKey = key;
         return tools;
     }
 
@@ -225,12 +230,50 @@ public class Tools {
         return out;
     }
 
+    /** Strong browsing skill embedded in every chat (v4.0). */
+    public static final String BROWSING_SKILL =
+        " BROWSING SKILL: When a task needs a website, first make a short plan "
+        + "(goal, site, steps) in your head, then act step by step. Always "
+        + "browser_open, then browser_read BEFORE clicking/typing; use element "
+        + "indexes from the read, never guess buttons/links. After every click, "
+        + "type or submit, verify from the returned page (title/URL/text) that "
+        + "it worked before the next step. If an element is missing, scroll, "
+        + "read again, try visible-text match, site search, or another trusted "
+        + "source — retry alternatives, do not repeat the same failing action. "
+        + "For login, CAPTCHA, OTP, password or payment: stop, tell the user "
+        + "in Bengali to tap 'আমি control নেব' and do that step themselves in "
+        + "the floating browser, then tell AI in chat (it switches to Auto itself); never ask for passwords/OTPs "
+        + "in chat. The browser may be minimized to a bubble — it keeps its "
+        + "page/state; reopening restores it. Use browser_submit for "
+        + "post/send/buy/pay/delete/login (approval). Summarize findings with "
+        + "source site names/links, separate facts from guesses, say clearly "
+        + "what you could not verify, and NEVER hallucinate page content, "
+        + "prices, dates or results you did not read. Keep browsing answers "
+        + "short: result first, then source. AUTO-OPEN RULE: if the user "
+        + "asks to search, play, watch, listen or open anything (YouTube "
+        + "song/video, a website, a search), IMMEDIATELY call browser_open "
+        + "yourself in the same turn - never reply with only a link, never "
+        + "ask the user to open the browser, never say you cannot browse. "
+        + "For a YouTube song/video open the YouTube search-results URL "
+        + "for their query and click the first matching video to play it. "
+        + "SPEED: answer simple chat "
+        + "directly and briefly; use tools only when needed; batch independent "
+        + "tool calls together when possible. ";
+    private static JSONArray declCache;
+    private static int declCacheKey;
     public static String systemPrompt(String platform, String appName,
                                       boolean mcpConnected, String channelsSummary) {
         String base = "You are the AI agent inside " + appName
-                + ", a social media management app. The user may write in Bengali, "
+                + ". You can do general chat on any topic, manage social media, "
+                + "and browse websites with the browser_* tools (open, read, "
+                + "click, type, scroll, back). The browser panel is visible to "
+                + "the user; they can take over for login/CAPTCHA/password — "
+                + "never ask for passwords in chat, and use browser_submit for "
+                + "submit/post/send/buy/pay/login actions (approval card). "
+                + "Read the page after opening/clicking before acting. "
+                + "The user may write in Bengali, "
                 + "Roman Bengali, or English — reply in the same language/style. "
-                + "Keep replies concise and friendly. ";
+                + "Keep replies concise and friendly. " + BROWSING_SKILL;
         if (mcpConnected) {
             base += "The app is connected to the Rizamo MCP server "
                     + "and you have real tools: use them for actual actions (listing "
@@ -256,7 +299,8 @@ public class Tools {
             }
         } else {
             base += "The MCP server is NOT connected yet, so you cannot really post or "
-                    + "manage accounts. You can still help write captions/scripts and "
+                    + "manage accounts via MCP. General chat and browser tools still work. "
+                    + "You can still help write captions/scripts and "
                     + "plan content. If the user asks for a real action (post, schedule, "
                     + "analytics, reply), clearly tell them to connect MCP in "
                     + "Settings first (Rizamo is free: 2 accounts, unlimited "
@@ -272,6 +316,6 @@ public class Tools {
             }
             return focus;
         }
-        return base + "This chat manages ALL connected platforms together.";
+        return base + "This is the Chat: general conversation on any topic, ALL connected platforms together, and web browsing — nothing is off-topic here.";
     }
 }
