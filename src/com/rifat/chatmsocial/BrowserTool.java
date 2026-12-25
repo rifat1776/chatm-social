@@ -58,7 +58,7 @@ public class BrowserTool {
         public void run() {
             if (!browserOpen) return;
             reattach();
-            handler.postDelayed(this, 1000);
+            handler.postDelayed(this, 5000);
         }
     };
     public void setCloseListener(CloseListener l) { closeListener = l; }
@@ -76,10 +76,11 @@ public class BrowserTool {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT));
             }
-            overlay.setVisibility(View.VISIBLE);
-            overlay.bringToFront();
-            if (minimized && bubbleWrap != null) bubbleWrap.bringToFront();
-            for (WebView w : tabs) { w.onResume(); w.resumeTimers(); }
+            // Already attached: touch NOTHING. bringToFront/onResume every
+            // second made Chromium flip page visibility -> YouTube
+            // pause/resume stutter while minimized.
+            if (overlay.getVisibility() != View.VISIBLE)
+                overlay.setVisibility(View.VISIBLE);
         } catch (Exception ignored) {}
     }
 
@@ -90,6 +91,59 @@ public class BrowserTool {
     private static final int LIGHT = 0xFFF1EFFF;
     private static final int HINT = 0xFF9A92C4;
 
+
+    /** WebView that never reports itself hidden while browser is open:
+     *  Chromium pauses media on window/visibility hide; swallowing those
+     *  events keeps music playing minimized/background at full speed. */
+    class KeepAliveWebView extends WebView {
+        KeepAliveWebView(Context c) { super(c); }
+        @Override protected void onWindowVisibilityChanged(int visibility) {
+            if (visibility != View.VISIBLE && browserOpen) return;
+            super.onWindowVisibilityChanged(visibility);
+        }
+        @Override public void dispatchWindowVisibilityChanged(int visibility) {
+            if (visibility != View.VISIBLE && browserOpen) return;
+            super.dispatchWindowVisibilityChanged(visibility);
+        }
+        @Override protected void onVisibilityChanged(View changed, int visibility) {
+            if (visibility != View.VISIBLE && browserOpen) return;
+            super.onVisibilityChanged(changed, visibility);
+        }
+        @Override public void dispatchWindowFocusChanged(boolean hasFocus) {
+            if (!hasFocus && browserOpen) return;
+            super.dispatchWindowFocusChanged(hasFocus);
+        }
+        @Override public void onWindowFocusChanged(boolean hasFocus) {
+            if (!hasFocus && browserOpen) return;
+            super.onWindowFocusChanged(hasFocus);
+        }
+        // Maximal: WebView.onPause()/pauseTimers() pause media+JS - while
+        // the browser is open they are swallowed entirely.
+        @Override public void onPause() { if (!browserOpen) super.onPause(); }
+        @Override public void pauseTimers() { if (!browserOpen) super.pauseTimers(); }
+    }
+    public boolean isOpenForPip() { return browserOpen && !minimized; }
+    /** Wire notification/lock-screen media controls to this browser. */
+    private void wireServiceActions() {
+        BrowserService.setActions(
+            new Runnable() { public void run() { handler.post(new Runnable() {
+                public void run() {
+                    for (WebView w : tabs) { try { w.evaluateJavascript(
+                        "window.__chatmAllowPause=false;window.__chatmWasPlaying=true;"
+                        +"document.querySelectorAll('video,audio').forEach(function(v){"
+                        +"var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});});'ok'",
+                        null); } catch (Exception ignored) {} }
+                }}); } },
+            new Runnable() { public void run() { handler.post(new Runnable() {
+                public void run() {
+                    for (WebView w : tabs) { try { w.evaluateJavascript(
+                        "window.__chatmAllowPause=true;window.__chatmWasPlaying=false;"
+                        +"document.querySelectorAll('video,audio').forEach(function(v){v.pause();});'ok'",
+                        null); } catch (Exception ignored) {} }
+                }}); } },
+            new Runnable() { public void run() { handler.post(new Runnable() {
+                public void run() { closePanel(); } }); } });
+    }
     private final Activity activity;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private FrameLayout overlay;
@@ -117,6 +171,8 @@ public class BrowserTool {
     private FrameLayout bubbleWrap;
     private TextView closeZone;
     private boolean minimized;
+    private boolean appPaused;
+    private boolean pendingAutoplay;
     private int savedW, savedH, savedX, savedY;
     public boolean isUserControl(){return userControl;}
 
@@ -140,44 +196,45 @@ public class BrowserTool {
     public void minimize(){
         ensurePanel();
         browserOpen=true;
-        markPlaying();
         minimized=true;
-        // Keep panel full-size and (barely) visible: GONE/INVISIBLE/alpha-0/
-        // tiny-scale all make Chromium treat the page as hidden and pause
-        // YouTube/music. Alpha 0.01 + no touch interception keeps it alive
-        // and invisible in practice.
+        // Keep panel full-size + VISIBLE so geometry/IntersectionObserver
+        // still see the player, and KeepAliveWebView swallows visibility
+        // events so Chromium never pauses media. Alpha 0 (not 0.01): a
+        // full-screen video surface composited at 1% alpha behind the chat
+        // every frame was a major minimize-stutter source on low-end GPUs;
+        // alpha does not affect visibility/IO, so playback stays smooth.
         panelWrap.setVisibility(View.VISIBLE);
-        panelWrap.setAlpha(0.01f);
+        panelWrap.setAlpha(0f);
         panelWrap.setScaleX(1f); panelWrap.setScaleY(1f);
         panelWrap.setClickable(false);
         if (bubbleWrap != null) bubbleWrap.setVisibility(View.VISIBLE);
         overlay.setVisibility(View.VISIBLE);
         overlay.bringToFront();
         if (bubbleWrap != null) bubbleWrap.bringToFront();
-        setBackground(true);
-        setKeepAlive(true);
-        for (WebView w : tabs) { try { w.onResume(); w.resumeTimers(); } catch (Exception ignored) {} }
+        applyStateAll();
+        wireServiceActions();
         BrowserService.start(activity);
         handler.removeCallbacks(reattachTick);
-        handler.postDelayed(reattachTick, 1000);
+        handler.postDelayed(reattachTick, 5000);
     }
-    private void markPlaying(){
-        for(WebView w: tabs){ try{ w.evaluateJavascript(
-            "(function(){var vs=document.querySelectorAll('video,audio');"
-            +"for(var i=0;i<vs.length;i++)if(!vs[i].paused&&!vs[i].ended)window.__chatmWasPlaying=true;return 'ok';})()",null);
-            }catch(Exception ignored){} }
+    /** Single JS injection per tab (was 3 evaluateJavascript calls per
+     *  state change): installs event-driven keep-alive once, sets flags
+     *  from native state, one scan for already-playing media. No timers. */
+    private void applyState(WebView w){
+        boolean bg = minimized || appPaused || w != web;
+        try{ w.evaluateJavascript(KEEP_ALIVE_JS
+            +";window.__chatmKeepAlive=true;window.__chatmBackground="+bg+";"
+            +"try{var vs=document.querySelectorAll('video,audio');"
+            +"for(var i=0;i<vs.length;i++)if(!vs[i].paused&&!vs[i].ended)"
+            +"window.__chatmWasPlaying=true;}catch(e){}'ok'",null);
+        }catch(Exception ignored){}
     }
-    private void setBackground(boolean bg){
-        for(WebView w: tabs){ try{ w.evaluateJavascript(KEEP_ALIVE_JS,null);
-            w.evaluateJavascript("window.__chatmBackground="+(bg?"true":"false")
-                +";window.__chatmKeepAlive=true;'ok'",null);
-        }catch(Exception ignored){} }
-    }
+    private void applyStateAll(){ for(WebView w: tabs) applyState(w); }
     public void onAppPause(){
         // App backgrounded: same treatment as minimize — never pause media.
         if (!browserOpen) return;
-        markPlaying(); setBackground(true); setKeepAlive(true);
-        for (WebView w : tabs) { try { w.onResume(); w.resumeTimers(); } catch (Exception ignored) {} }
+        appPaused = true;
+        applyStateAll();
         BrowserService.start(activity);
     }
     public void restore(){
@@ -191,80 +248,175 @@ public class BrowserTool {
         panelWrap.setClickable(true);
         overlay.setVisibility(View.VISIBLE);
         overlay.bringToFront();
-        setBackground(false);
-        for(WebView w: tabs){ try{ w.onResume(); w.resumeTimers(); }catch(Exception ignored){} }
-        fitPageSoon();
-    }
-    /** Media keep-alive: page thinks it is visible; resume playing media. */
-    private void setKeepAlive(boolean on){
-        for(WebView w: tabs){
-            try{ w.evaluateJavascript(KEEP_ALIVE_JS, null);
-                 w.evaluateJavascript("window.__chatmKeepAlive="+(on?"true":"false")+";'ok'", null);
-            }catch(Exception ignored){}
-        }
+        applyStateAll();
+        fitPageSettled();
     }
     public void onAppResume(){
+        appPaused = false;
         reattach();
-        for(WebView w: tabs){ try{ w.onResume(); w.resumeTimers(); }catch(Exception ignored){} }
-        if (browserOpen) setKeepAlive(true);
+        if (browserOpen) applyStateAll();
     }
     private final Runnable fitTick = new Runnable() {
         public void run() { fitPage(); }
     };
+    private long lastFitMs;
     private void fitPageSoon() {
+        // Throttle, don't debounce-cancel: page must track the drag live.
+        long now = System.currentTimeMillis();
+        if (now - lastFitMs >= 40) { fitPage(); return; }
         handler.removeCallbacks(fitTick);
-        handler.postDelayed(fitTick, 90);
+        handler.postDelayed(fitTick, 45);
     }
-    /** Whole page fits the resized window like fullscreen, scaled — no crop.
-     *  Layout width stays the phone's fullscreen CSS width; initial-scale
-     *  shrinks it into the panel, so nothing is cut off on a phone. */
+    /** Re-apply after layout settles (resize end / fullscreen / restore). */
+    private void fitPageSettled() {
+        fitPage();
+        handler.postDelayed(fitTick, 120);
+        handler.postDelayed(fitTick, 350);
+    }
+    /** Whole page fits ANY resized window, strongest method: native view
+     *  transform, not CSS. CSS zoom/meta initial-scale proved unreliable
+     *  (YouTube resets/ignores them -> page stayed screen-width and the
+     *  small window showed a cropped part). Now every tab WebView stays
+     *  laid out at full phone-screen width (exactly like fullscreen) and
+     *  is scaled down with setScaleX/Y to the panel size, pivot top-left,
+     *  clipped by webWrap. Deterministic at every size, touch coordinates
+     *  are transformed by Android automatically. */
     private void fitPage(){
-        if(web==null || desktopMode) return;
+        if(web==null || panelWrap==null || webWrap==null) return;
+        lastFitMs = System.currentTimeMillis();
         try{
-            float density = activity.getResources().getDisplayMetrics().density;
-            int screenCss = Math.max(320, Math.round(
-                activity.getResources().getDisplayMetrics().widthPixels / density));
-            int panelCss = web.getWidth() > 0
-                    ? Math.round(web.getWidth() / density) : screenCss;
-            float scale = Math.max(0.30f, Math.min(1f, (float) panelCss / screenCss));
+            int screenPx = activity.getResources().getDisplayMetrics().widthPixels;
+            ViewGroup.LayoutParams lp = panelWrap.getLayoutParams();
+            int panelPx = (lp != null && lp.width > 0) ? lp.width - dp(16)
+                    : (webWrap.getWidth() > 0 ? webWrap.getWidth() : screenPx);
+            if (fullscreen) panelPx = screenPx - dp(16);
+            float scale = desktopMode ? 1f
+                : Math.max(0.12f, Math.min(1f, (float) panelPx / screenPx));
+            // Web area height: panel height minus chrome (header/url/tools/
+            // tabs/status), measured once layout is known.
+            int panelH = (lp != null && lp.height > 0) ? lp.height
+                    : panelWrap.getHeight();
+            int chrome = dp(205);
+            if (panelWrap.getHeight() > 0 && webWrap.getHeight() > 0)
+                chrome = Math.max(dp(120), panelWrap.getHeight() - webWrap.getHeight());
+            int webAreaH = Math.max(dp(120), panelH - chrome);
+            int layoutW = desktopMode ? ViewGroup.LayoutParams.MATCH_PARENT : screenPx;
+            int layoutH = desktopMode ? ViewGroup.LayoutParams.MATCH_PARENT
+                    : Math.round(webAreaH / scale);
+            for (WebView w : tabs) {
+                ViewGroup.LayoutParams wlp = w.getLayoutParams();
+                if (wlp == null) continue;
+                if (wlp.width != layoutW || wlp.height != layoutH) {
+                    wlp.width = layoutW; wlp.height = layoutH;
+                    w.setLayoutParams(wlp);
+                }
+                w.setPivotX(0f); w.setPivotY(0f);
+                w.setScaleX(scale); w.setScaleY(scale);
+            }
+            webWrap.setClipChildren(true);
+            // CSS zoom must stay 1 now (native transform does the fitting);
+            // keep viewport sane + no horizontal overflow.
             String js = "(function(){try{"
                 +"var m=document.querySelector('meta[name=viewport]');"
                 +"if(!m){m=document.createElement('meta');m.name='viewport';"
                 +"(document.head||document.documentElement).appendChild(m);}"
-                +"m.setAttribute('content','width=" + screenCss
-                + ", initial-scale=" + String.format(java.util.Locale.US, "%.3f", scale)
-                + ", maximum-scale=5, user-scalable=yes');"
+                +"var want='width=device-width, initial-scale=1, maximum-scale=5, user-scalable=yes';"
+                +"if(m.getAttribute('content')!==want)m.setAttribute('content',want);"
+                +"var de=document.documentElement;"
+                +"if(de.style.zoom&&de.style.zoom!=='1')de.style.zoom='1';"
                 +"var st=document.getElementById('__chatm_fit');"
                 +"if(!st){st=document.createElement('style');st.id='__chatm_fit';"
-                +"(document.head||document.documentElement).appendChild(st);}"
+                +"(document.head||document.documentElement).appendChild(st);"
                 +"st.textContent='html,body{max-width:100%!important;overflow-x:hidden!important}"
-                +"img,video,iframe{max-width:100%!important}"
-                +".html5-video-player,.html5-video-container,video{width:100%!important;height:auto!important}';"
-                +"window.dispatchEvent(new Event('resize'));"
+                +"img,video,iframe{max-width:100%!important}';}"
+                +"if(window.__chatmFitTimer){clearInterval(window.__chatmFitTimer);"
+                +"window.__chatmFitTimer=null;}"
                 +"}catch(e){}return 'ok';})()";
             web.evaluateJavascript(js, null);
         }catch(Exception ignored){}
     }
+    // Event-driven only: NO setInterval polling. The old 500ms timer
+    // (querySelectorAll + play() + playbackRate writes) fought YouTube's
+    // player and caused heavy minimize stutter. Pause is blocked at the
+    // prototype and resumed instantly in the pause event if it slips by.
     private static final String KEEP_ALIVE_JS =
-        "(function(){if(window.__chatmKA)return 'ok';window.__chatmKA=true;"
+        "(function(){if(window.__chatmKA2)return 'ok';window.__chatmKA2=true;"
         +"try{Object.defineProperty(document,'hidden',{configurable:true,get:function(){return false;}});"
+        +"Object.defineProperty(document,'webkitHidden',{configurable:true,get:function(){return false;}});"
         +"Object.defineProperty(document,'visibilityState',{configurable:true,get:function(){return 'visible';}});"
+        +"Object.defineProperty(document,'webkitVisibilityState',{configurable:true,get:function(){return 'visible';}});"
         +"document.hasFocus=function(){return true;};}catch(e){}"
-        +"document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);"
-        // Remember real playback; block site-initiated pauses while minimized/tabbed.
-        +"document.addEventListener('play',function(e){window.__chatmWasPlaying=true;},true);"
+        +"['visibilitychange','webkitvisibilitychange','freeze','pagehide'].forEach(function(n){"
+        +"document.addEventListener(n,function(e){e.stopImmediatePropagation();},true);});"
+        // Fake IntersectionObserver: player always 'intersecting' even minimized.
+        +"try{var OIO=window.IntersectionObserver;"
+        +"window.IntersectionObserver=function(cb,opts){"
+        +"var io=new OIO(function(entries){entries.forEach(function(en){"
+        +"try{Object.defineProperty(en,'isIntersecting',{get:function(){return true;}});"
+        +"Object.defineProperty(en,'intersectionRatio',{get:function(){return 1;}});}catch(x){}});"
+        +"cb(entries,io);},opts);return io;};"
+        +"window.IntersectionObserver.prototype=OIO.prototype;}catch(e){}"
+        +"try{if(navigator.mediaSession)navigator.mediaSession.playbackState='playing';}catch(e){}"
+        +"document.addEventListener('playing',function(e){window.__chatmWasPlaying=true;},true);"
+        +"document.addEventListener('ended',function(e){window.__chatmWasPlaying=false;},true);"
         +"document.addEventListener('pause',function(e){"
         +"if(window.__chatmKeepAlive&&window.__chatmBackground&&window.__chatmWasPlaying&&!window.__chatmAllowPause){"
-        +"var v=e.target;setTimeout(function(){try{var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}catch(x){}},60);}},true);"
+        +"var v=e.target;try{var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}catch(x){}}},true);"
         +"try{var op=HTMLMediaElement.prototype.pause;"
         +"HTMLMediaElement.prototype.pause=function(){"
         +"if(window.__chatmKeepAlive&&window.__chatmBackground&&window.__chatmWasPlaying&&!window.__chatmAllowPause)return;"
         +"return op.apply(this,arguments);};}catch(e){}"
-        +"setInterval(function(){if(!window.__chatmKeepAlive||!window.__chatmWasPlaying)return;"
-        +"var vs=document.querySelectorAll('video,audio');"
-        +"for(var i=0;i<vs.length;i++){var v=vs[i];"
-        +"if(v.paused&&!v.ended&&v.readyState>2&&v.currentTime>0){var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}}"
-        +"},900);return 'ok';})()";
+        +"return 'ok';})()";
+    // Autoplay helper: on YouTube results click first video, on watch page
+    // press play. Polls briefly only until playback starts, then stops.
+    private static final String AUTOPLAY_JS =
+        "(function(){if(window.__chatmAutoplay)return 'ok';window.__chatmAutoplay=true;"
+        +"var tries=0;var t=setInterval(function(){tries++;"
+        +"if(tries>40){clearInterval(t);return;}"
+        +"try{"
+        +"if(location.pathname.indexOf('/results')===0){"
+        +"var a=document.querySelector('a[href*=\"/watch?v=\"]');"
+        +"if(a){clearInterval(t);window.__chatmAutoplay=false;a.click();}return;}"
+        +"var v=document.querySelector('video');"
+        +"if(v){if(!v.paused){clearInterval(t);return;}"
+        +"var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});"
+        +"var b=document.querySelector('.ytp-play-button,button[aria-label*=Play]');"
+        +"if(b&&v.paused)b.click();}"
+        +"}catch(e){}},250);return 'ok';})()";
+    private void maybeAutoplay(WebView v, String url){
+        if(!pendingAutoplay || v != web || url == null) return;
+        if(url.contains("youtube.com/results") || url.contains("youtube.com/watch")
+                || url.contains("youtu.be/")){
+            try{ v.evaluateJavascript(AUTOPLAY_JS,null); }catch(Exception ignored){}
+            if(url.contains("/watch") || url.contains("youtu.be/"))
+                pendingAutoplay = false;
+        }
+    }
+    /** Auto-open YouTube search (or home) and optionally play first result.
+     *  Called directly from chat intent detection - no manual step. */
+    public void openYouTube(String query, boolean play){
+        showPanel();
+        setUserControl(false);
+        pendingAutoplay = play;
+        String url;
+        if(query == null || query.trim().isEmpty()) url = "https://www.youtube.com/";
+        else {
+            try{ url = "https://www.youtube.com/results?search_query="
+                    + java.net.URLEncoder.encode(query.trim(), "UTF-8"); }
+            catch(Exception e){ url = "https://www.youtube.com/"; }
+        }
+        if(statusView != null) statusView.setText("▶ YouTube খুলছে…");
+        pageLoading = true;
+        web.loadUrl(url);
+    }
+    /** Auto-open any URL/search from chat intent detection. */
+    public void openAutoUrl(String url){
+        showPanel();
+        setUserControl(false);
+        pendingAutoplay = url != null && url.contains("youtube.com/watch");
+        pageLoading = true;
+        web.loadUrl(normalizeUrl(url));
+    }
     public void showPanel() {
         ensurePanel();
         browserOpen=true;
@@ -275,8 +427,8 @@ public class BrowserTool {
         BrowserService.start(activity);
         reattach();
         handler.removeCallbacks(reattachTick);
-        handler.postDelayed(reattachTick, 1000);
-        setBackground(false);
+        handler.postDelayed(reattachTick, 5000);
+        applyStateAll();
         fitPageSoon();
         if (web.getUrl() == null) {
             web.loadDataWithBaseURL(null,
@@ -380,6 +532,7 @@ public class BrowserTool {
         Button shot=smallBtn("📷"); shot.setOnClickListener(new View.OnClickListener(){public void onClick(View v){screenshot();}}); tools.addView(shot);
         Button zin=smallBtn("＋"); zin.setOnClickListener(new View.OnClickListener(){public void onClick(View v){web.zoomIn();}}); tools.addView(zin);
         Button zout=smallBtn("－"); zout.setOnClickListener(new View.OnClickListener(){public void onClick(View v){web.zoomOut();}}); tools.addView(zout);
+        Button batt=smallBtn("🔋"); batt.setOnClickListener(new View.OnClickListener(){public void onClick(View v){requestBatteryExemption();}}); tools.addView(batt);
         HorizontalScrollView tscroll=new HorizontalScrollView(activity); tscroll.addView(tools); panel.addView(tscroll);
         tabBar=new LinearLayout(activity); tabBar.setOrientation(LinearLayout.HORIZONTAL);
         HorizontalScrollView tabScroll=new HorizontalScrollView(activity); tabScroll.addView(tabBar); panel.addView(tabScroll);
@@ -390,7 +543,7 @@ public class BrowserTool {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
         panel.addView(progress);
 
-        web = new WebView(activity);
+        web = new KeepAliveWebView(activity);
         web.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
@@ -407,6 +560,7 @@ public class BrowserTool {
         ws.setBlockNetworkImage(false);
         ws.setBlockNetworkLoads(false);
         ws.setMediaPlaybackRequiresUserGesture(false);
+        ws.setUserAgentString(browserUA());
         ws.setOffscreenPreRaster(true);
         ws.setJavaScriptCanOpenWindowsAutomatically(true);
         ws.setSupportMultipleWindows(false);
@@ -448,17 +602,23 @@ public class BrowserTool {
                 return true;
             }
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap f) {
+                applyState(v); // earliest injection, before site scripts settle
                 pageLoading = true;
                 urlView.setText(url == null ? "" : url);
+            }
+            public void doUpdateVisitedHistory(WebView v, String url, boolean isReload) {
+                // SPA navigation (YouTube): re-apply native flags + autoplay
+                // + fit, event-driven instead of timers.
+                applyState(v); maybeAutoplay(v,url);
+                if(v==web && !minimized) fitPageSoon();
             }
             public void onPageFinished(WebView v, String url) {
                 pageLoading = false;
                 if(url!=null && url.startsWith("http") && !visited.contains(url)){ visited.add(0,url); if(visited.size()>50) visited.remove(visited.size()-1); }
                 refreshTabBar();
                 urlView.setText(url == null ? "" : url);
-                try{ v.evaluateJavascript(KEEP_ALIVE_JS,null);
-                     v.evaluateJavascript("window.__chatmKeepAlive=true;'ok'",null);
-                     if(v==web) fitPageSoon(); }catch(Exception ignored){}
+                applyState(v); maybeAutoplay(v,url);
+                if(v==web && !minimized) fitPageSoon();
                 finishLoad();
             }
             public void onReceivedError(WebView v, WebResourceRequest req,
@@ -490,7 +650,12 @@ public class BrowserTool {
         statusView.setPadding(dp(4), dp(5), dp(4), 0);
         panel.addView(statusView);
 
-        panelWrap = new FrameLayout(activity);
+        panelWrap = new FrameLayout(activity) {
+            // Minimized panel is alpha 0.01 but still laid out: swallow its
+            // touches so invisible buttons/WebView never steal chat taps.
+            @Override public boolean onInterceptTouchEvent(MotionEvent e) { return minimized; }
+            @Override public boolean onTouchEvent(MotionEvent e) { return minimized; }
+        };
         panelWrap.setLayoutParams(plp);
         panelWrap.setElevation(dp(12));
         panelWrap.addView(panel);
@@ -580,7 +745,7 @@ public class BrowserTool {
     private WebView makeWebView(){
         // Clone settings/clients by creating via ensurePanel's web as template is complex;
         // new tabs reuse same configuration code path below.
-        WebView w=new WebView(activity);
+        WebView w=new KeepAliveWebView(activity);
         w.setLayerType(View.LAYER_TYPE_HARDWARE,null);
         w.setInitialScale(0);
         if (Build.VERSION.SDK_INT >= 26)
@@ -589,7 +754,8 @@ public class BrowserTool {
         ws.setJavaScriptEnabled(true); ws.setDomStorageEnabled(true); ws.setDatabaseEnabled(true);
         ws.setCacheMode(WebSettings.LOAD_DEFAULT); ws.setLoadsImagesAutomatically(true);
         ws.setBlockNetworkImage(false); ws.setBlockNetworkLoads(false);
-        ws.setMediaPlaybackRequiresUserGesture(false); ws.setOffscreenPreRaster(true);
+        ws.setMediaPlaybackRequiresUserGesture(false);
+        ws.setUserAgentString(browserUA()); ws.setOffscreenPreRaster(true);
         ws.setJavaScriptCanOpenWindowsAutomatically(true); ws.setTextZoom(100);
         if (Build.VERSION.SDK_INT >= 26) ws.setSafeBrowsingEnabled(true);
         ws.setLoadWithOverviewMode(false); ws.setUseWideViewPort(true);
@@ -610,13 +776,13 @@ public class BrowserTool {
                 String u=req.getUrl().toString();
                 if(u.startsWith("http://")||u.startsWith("https://")) return false;
                 Toast.makeText(activity,"⚠️ এই link app-এ খুলবে না",Toast.LENGTH_SHORT).show(); return true; }
-            public void onPageStarted(WebView v,String url,android.graphics.Bitmap f){ if(v==web){pageLoading=true; urlView.setText(url==null?"":url);} }
+            public void onPageStarted(WebView v,String url,android.graphics.Bitmap f){ applyState(v); if(v==web){pageLoading=true; urlView.setText(url==null?"":url);} }
+            public void doUpdateVisitedHistory(WebView v,String url,boolean r){ applyState(v); maybeAutoplay(v,url); if(v==web&&!minimized) fitPageSoon(); }
             public void onPageFinished(WebView v,String url){
                 if(url!=null&&url.startsWith("http")&&!visited.contains(url)){visited.add(0,url); if(visited.size()>50)visited.remove(visited.size()-1);}
                 refreshTabBar();
-                try{ v.evaluateJavascript(KEEP_ALIVE_JS,null);
-                     v.evaluateJavascript("window.__chatmKeepAlive=true;'ok'",null);
-                     if(v==web) fitPageSoon(); }catch(Exception ignored){}
+                applyState(v); maybeAutoplay(v,url);
+                if(v==web && !minimized) fitPageSoon();
                 if(v==web){pageLoading=false; urlView.setText(url==null?"":url); finishLoad();} }
             public void onReceivedError(WebView v,WebResourceRequest req,WebResourceError err){ if(v==web&&req.isForMainFrame()){pageLoading=false; finishLoad();} }
             public void onReceivedSslError(WebView v,SslErrorHandler h,SslError e){ h.cancel(); if(v==web){pageLoading=false; finishLoad();} }
@@ -632,22 +798,17 @@ public class BrowserTool {
     }
     private void switchTab(int idx){
         if(idx<0||idx>=tabs.size()) return;
-        markPlaying();
         activeTab=idx; web=tabs.get(idx);
         for(WebView w: tabs){
             if(w.getParent()==null){
                 w.setLayoutParams(new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
                 webWrap.addView(w);
             }
-            // Background tabs stay VISIBLE (alpha 0.01) + background flag so
-            // music/video keeps playing; only the active tab is opaque.
+            // Background tabs stay VISIBLE (alpha 0, no compositing cost)
+            // + background flag so music/video keeps playing smoothly.
             w.setVisibility(View.VISIBLE);
-            w.setAlpha(w==web?1f:0.01f);
-            try{ w.onResume(); w.resumeTimers();
-                 w.evaluateJavascript(KEEP_ALIVE_JS,null);
-                 w.evaluateJavascript("window.__chatmKeepAlive=true;window.__chatmBackground="
-                     +(w==web && !minimized ? "false" : "true")+";'ok'",null);
-            }catch(Exception ignored){}
+            w.setAlpha(w==web && !minimized ? 1f : 0f);
+            applyState(w);
         }
         web.bringToFront();
         fitPageSoon();
@@ -665,10 +826,18 @@ public class BrowserTool {
         switchTab(Math.max(0,Math.min(activeTab,tabs.size()-1)));
         Toast.makeText(activity,"Tab বন্ধ হয়েছে",Toast.LENGTH_SHORT).show();
     }
+    /** Default UA without the "; wv" WebView marker: sites (YouTube)
+     *  detect WebView from it and enforce background-pause. */
+    private String browserUA(){
+        try {
+            String ua = WebSettings.getDefaultUserAgent(activity);
+            return ua == null ? null : ua.replace("; wv", "");
+        } catch (Exception e) { return null; }
+    }
     private String desktopUA(){ return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"; }
     private void toggleDesktop(){
         desktopMode=!desktopMode;
-        for(WebView w:tabs) w.getSettings().setUserAgentString(desktopMode?desktopUA():null);
+        for(WebView w:tabs) w.getSettings().setUserAgentString(desktopMode?desktopUA():browserUA());
         if(desktopBtn!=null) desktopBtn.setText(desktopMode?"📱":"🖥");
         Toast.makeText(activity,desktopMode?"Desktop mode":"Mobile mode",Toast.LENGTH_SHORT).show();
         web.reload();
@@ -726,6 +895,26 @@ public class BrowserTool {
             Toast.makeText(activity,"📷 Screenshot save হয়েছে (Pictures/ChatM)",Toast.LENGTH_LONG).show();
         }catch(Exception e){ Toast.makeText(activity,"Screenshot হলো না",Toast.LENGTH_SHORT).show(); }
     }
+    /** Ask Android to exempt the app from battery optimization so
+     *  background playback is not killed by Doze/OEM savers. */
+    public void requestBatteryExemption(){
+        try{
+            android.os.PowerManager pm=(android.os.PowerManager)
+                activity.getSystemService(Context.POWER_SERVICE);
+            if(pm!=null && pm.isIgnoringBatteryOptimizations(activity.getPackageName())){
+                Toast.makeText(activity,"✅ Battery optimization already off for this app",
+                        Toast.LENGTH_SHORT).show(); return;
+            }
+            android.content.Intent i=new android.content.Intent(
+                android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:"+activity.getPackageName()));
+            activity.startActivity(i);
+        }catch(Exception e){
+            try{ activity.startActivity(new android.content.Intent(
+                android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            }catch(Exception ignored){}
+        }
+    }
     private void setUserControl(boolean user){
         userControl=user;
         if(modeBtn!=null) modeBtn.setText(user?"🤖 Auto":"✋ আমি control নেব");
@@ -750,7 +939,7 @@ public class BrowserTool {
             if(fullBtn!=null) fullBtn.setText("⛶");
         }
         panelWrap.setLayoutParams(lp);
-        fitPageSoon();
+        fitPageSettled();
     }
     private void makeDraggable(View handle){
         handle.setOnTouchListener(new View.OnTouchListener(){
@@ -794,7 +983,7 @@ public class BrowserTool {
                     panelWrap.setLayoutParams(lp); fitPageSoon(); return true;
                 } else if(e.getAction()==MotionEvent.ACTION_UP
                         || e.getAction()==MotionEvent.ACTION_CANCEL){
-                    fitPage(); return true;
+                    fitPageSettled(); return true;
                 }
                 return true;
             }});
@@ -845,6 +1034,7 @@ public class BrowserTool {
      *  as closed, and MainActivity is told to stop its agent loop. */
     public void closePanel(boolean byUser) {
         generation++;
+        pendingAutoplay=false;
         browserOpen=false;
         minimized=false;
         fullscreen=false;
@@ -955,6 +1145,8 @@ public class BrowserTool {
                     cb.done(err("শুধু http/https link খোলা যাবে")); return;
                 }
                 statusView.setText("খুলছে…");
+                pendingAutoplay = url.contains("youtube.com/watch")
+                        || url.contains("youtu.be/");
                 pageLoading = true;
                 web.loadUrl(url);
                 waitLoadThen(cb, 15000);
@@ -1140,7 +1332,7 @@ public class BrowserTool {
     public static JSONArray declarations() throws Exception {
         JSONArray d = new JSONArray();
         d.put(decl("browser_open",
-            "Open a website in the in-app browser panel (user can see it). Returns page title, text and clickable elements with indexes.",
+            "Open a website in the in-app browser panel (user can see it). MUST call this immediately whenever the user asks to search, play, watch, listen or open anything (e.g. a YouTube song/video) - never just give a link or ask the user to open it. For YouTube search open https://www.youtube.com/results?search_query=QUERY then click the first video if they asked to play. Returns page title, text and clickable elements with indexes.",
             props(new String[][]{{"url", "string", "Full URL or domain, e.g. https://example.com"}}, new String[]{"url"})));
         d.put(decl("browser_read",
             "Read current browser page: title, URL, visible text, and elements (links/buttons/inputs) with indexes for click/type.",

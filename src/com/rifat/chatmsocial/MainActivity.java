@@ -545,6 +545,15 @@ public class MainActivity extends Activity {
 
     private TextView navTab(String icon, String label, boolean active, final Runnable action) {
         TextView t = text(icon + "\n" + label, 10, active ? LIGHT_TEXT : 0xB3C4BEE6, active);
+        // Standard bottom-nav icon size (~24dp glyph), label stays small.
+        android.text.SpannableString span =
+                new android.text.SpannableString(icon + "\n" + label);
+        span.setSpan(new android.text.style.AbsoluteSizeSpan(dp(22)),
+                0, icon.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        span.setSpan(new android.text.style.AbsoluteSizeSpan(dp(10)),
+                icon.length() + 1, span.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        t.setText(span);
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(4), dp(4), dp(4), dp(4));
         if (active) {
@@ -637,7 +646,7 @@ public class MainActivity extends Activity {
         title.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         header.addView(title);
-        ImageView avatar = avatarView(52);
+        ImageView avatar = avatarView(64);
         avatar.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { showProfile(); }
         });
@@ -749,7 +758,7 @@ public class MainActivity extends Activity {
 
         LinearLayout c = card();
         c.setGravity(Gravity.CENTER_HORIZONTAL);
-        ImageView avatar = avatarView(120);
+        ImageView avatar = avatarView(136);
         avatar.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { pickImage(REQ_PROFILE_PIC); }
         });
@@ -1040,6 +1049,8 @@ public class MainActivity extends Activity {
         root.addView(appearanceCard());
         root.addView(sectionHeader("Privacy"));
         root.addView(privacyCard());
+        root.addView(sectionHeader("Background Play"));
+        root.addView(backgroundPlayCard());
         root.addView(sectionHeader("Update"));
         root.addView(updateCard());
         root.addView(sectionHeader("About"));
@@ -1049,6 +1060,34 @@ public class MainActivity extends Activity {
                 13, 0xFFB8B2D9, false));
         root.addView(about);
         setTabContent(scroll, "profile");
+    }
+
+    // ---------- Background play / battery card ----------
+    private View backgroundPlayCard() {
+        LinearLayout c = compactCard();
+        c.addView(text("🔋 Background Play", 16, LIGHT_TEXT, true));
+        boolean exempt = false;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager)
+                    getSystemService(Context.POWER_SERVICE);
+            exempt = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Exception ignored) {}
+        c.addView(text(exempt
+                ? "✅ Battery optimization off — গান minimize/background-এ চলবে।"
+                : "গান minimize করলে বন্ধ হলে battery optimization off করো — "
+                  + "phone app-কে background-এ থামিয়ে দেয়।",
+                13, 0xFFB8B2D9, false));
+        Button btn = compactButton(primaryButton(exempt
+                ? "✅ Battery optimization off আছে"
+                : "🔋 Battery optimization off করো"));
+        btn.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        btn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { browser().requestBatteryExemption(); }
+        });
+        c.addView(btn);
+        return c;
     }
 
     // ---------- Update check card (v4.3, beautiful gradient) ----------
@@ -3641,7 +3680,7 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.addView(avatarView(52));
+        row.addView(avatarView(64));
         LinearLayout mid = new LinearLayout(this);
         mid.setOrientation(LinearLayout.VERTICAL);
         mid.setPadding(dp(12), 0, 0, 0);
@@ -4551,7 +4590,107 @@ public class MainActivity extends Activity {
             addBubble("❌ " + e.getMessage(), false);
             return;
         }
+        if (tryAutoBrowse(msg)) return;
         callGemini(0);
+    }
+
+    /** Deterministic auto-browse: search/play/open requests open the
+     *  browser themselves immediately (model tool-choice was unreliable:
+     *  it answered with text/links and never opened the panel). Returns
+     *  true if handled here, skipping the Gemini round-trip. */
+    private boolean tryAutoBrowse(String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(Locale.US).trim();
+        if (m.isEmpty() || m.length() > 200) return false;
+        String[] manage = {"post","publish","analytics","channel","upload",
+            "subscribe","schedule","comment","পোস্ট","আপলোড","চ্যানেল","অ্যানালিটিক্স"};
+        for (String w : manage) if (m.contains(w)) return false;
+        boolean yt = m.contains("youtube") || m.contains("ইউটিউব")
+                || m.contains("youtu.be");
+        boolean play = containsAny(m, "play","চালাও","চালা","শোনাও","শুনতে",
+                "শুনব","শুনি","listen","watch","দেখতে","দেখাও","গান","song",
+                "music","ভিডিও","video");
+        boolean search = containsAny(m, "search","খোঁজ","খুঁজ","সার্চ","find","দেখো");
+        boolean open = containsAny(m, "open","খোলো","খুলো","খুলে","browser",
+                "ব্রাউজার","website","ওয়েবসাইট","ঢোকো","যাও");
+        boolean songOnly = containsAny(m, "গান","song","music")
+                && containsAny(m, "শুন","চালা","play","listen","দাও","লাগাও");
+        String url = extractUrl(msg);
+        String reply = null;
+        if (yt && (play || search || open)) {
+            String q = cleanBrowseQuery(msg);
+            boolean doPlay = play && !q.isEmpty();
+            browser().openYouTube(q, doPlay);
+            reply = doPlay ? "▶ YouTube খুলে \"" + q + "\" চালাচ্ছি…"
+                    : (q.isEmpty() ? "▶ YouTube খুলছি…"
+                    : "▶ YouTube-এ \"" + q + "\" search করছি…");
+        } else if (songOnly) {
+            String q = cleanBrowseQuery(msg);
+            if (q.isEmpty()) return false;
+            browser().openYouTube(q, true);
+            reply = "▶ YouTube খুলে \"" + q + "\" চালাচ্ছি…";
+        } else if (url != null && (open || search || play)) {
+            browser().openAutoUrl(url);
+            reply = "🌐 Browser খুলছি: " + url;
+        } else if (open && containsAny(m, "browser","ব্রাউজার","website","ওয়েবসাইট")) {
+            String q = cleanBrowseQuery(msg);
+            if (!q.isEmpty() && q.contains(".")) {
+                browser().openAutoUrl(q);
+                reply = "🌐 Browser খুলছি: " + q;
+            } else if (search && !q.isEmpty()) {
+                try {
+                    browser().openAutoUrl("https://www.google.com/search?q="
+                            + java.net.URLEncoder.encode(q, "UTF-8"));
+                    reply = "🌐 Browser-এ \"" + q + "\" search করছি…";
+                } catch (Exception e) { return false; }
+            } else {
+                browser().showPanel();
+                reply = "🌐 Browser খুলেছি।";
+            }
+        } else {
+            return false;
+        }
+        addBubble(reply, false);
+        setHeaderStatus("🌐 Browser চলছে…", true);
+        try {
+            JSONObject modelTurn = new JSONObject();
+            modelTurn.put("role", "model");
+            JSONArray parts = new JSONArray();
+            parts.put(new JSONObject().put("text", reply));
+            modelTurn.put("parts", parts);
+            history().put(modelTurn);
+            saveConversations();
+        } catch (Exception ignored) {}
+        scrollChatToBottom();
+        return true;
+    }
+    private boolean containsAny(String m, String... words) {
+        for (String w : words) if (m.contains(w)) return true;
+        return false;
+    }
+    private String extractUrl(String msg) {
+        for (String tok : msg.split("\\s+")) {
+            String t = tok.trim();
+            if (t.startsWith("http://") || t.startsWith("https://")
+                    || t.startsWith("www.")) return t;
+        }
+        return null;
+    }
+    /** Strip trigger words, keep the actual search query. */
+    private String cleanBrowseQuery(String msg) {
+        String q = " " + msg + " ";
+        String[] strip = {"youtube","ইউটিউব","youtu.be","search","সার্চ","খোঁজো",
+            "খুঁজো","খোঁজ","খুঁজে","find","play","চালাও","চালিয়ে","চালা","শোনাও",
+            "শুনতে চাই","শুনবো","শুনব","শুনি","listen","watch","দেখতে চাই",
+            "দেখাও","দেখো","open","খোলো","খুলো","খুলে দাও","খুলে","browser",
+            "ব্রাউজার","website","ওয়েবসাইট","ঢোকো","গিয়ে","যাও","গান","song",
+            "music","ভিডিও","video","একটা","একটি","আমাকে","আমার জন্য","please",
+            "করো","করে দাও","করে","দাও","লাগাও","এ","তে","থেকে","in","on","the","a"};
+        for (String w : strip) {
+            q = q.replaceAll("(?i)(^|\\s)" + java.util.regex.Pattern.quote(w)
+                    + "(?=\\s|$|[।,.!?])", " ");
+        }
+        return q.replaceAll("[।,.!?]+", " ").replaceAll("\\s+", " ").trim();
     }
 
     private void callGemini(final int depth) {
@@ -4561,7 +4700,8 @@ public class MainActivity extends Activity {
         if (depth == 0 && "auto".equals(chosenModel) && pendingImage == null) {
             String m = lastUserMsg.toLowerCase(Locale.US);
             String[] heavy = {"post","publish","browser","website","http","analytics",
-                "schedule","comment","message","search","খোঁজ","পোস্ট","ওয়েবসাইট","ব্রাউজ"};
+                "schedule","comment","message","search","youtube","song","play","video",
+                "খোঁজ","পোস্ট","ওয়েবসাইট","ব্রাউজ","ইউটিউব","গান","চালাও","শুন","ভিডিও"};
             boolean simple = m.length() > 0 && m.length() <= 140;
             for (String h : heavy) if (m.contains(h)) simple = false;
             if (simple) chosenModel = "gemini-3.5-flash-lite";
@@ -6066,6 +6206,23 @@ public class MainActivity extends Activity {
                         Toast.LENGTH_LONG).show();
             }
         }
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        // Picture-in-Picture when leaving with the browser visible, so
+        // video keeps playing in a floating window.
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && browserTool != null
+                    && browserTool.isOpenForPip()) {
+                android.app.PictureInPictureParams params =
+                        new android.app.PictureInPictureParams.Builder()
+                        .setAspectRatio(new android.util.Rational(16, 9))
+                        .build();
+                enterPictureInPictureMode(params);
+            }
+        } catch (Exception ignored) {}
     }
 
     @Override
