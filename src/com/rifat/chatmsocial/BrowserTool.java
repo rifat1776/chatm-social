@@ -51,6 +51,8 @@ public class BrowserTool {
 
     public interface Callback { void done(JSONObject result); }
     public interface CloseListener { void onBrowserClosedByUser(); }
+    public interface LoginListener { void onLoginState(String site, String state, String url); }
+    private int loginToken;
     private CloseListener closeListener;
     private int generation; // bumped on close: stale AI callbacks die
     private boolean browserOpen;
@@ -290,8 +292,9 @@ public class BrowserTool {
             int panelPx = (lp != null && lp.width > 0) ? lp.width - dp(16)
                     : (webWrap.getWidth() > 0 ? webWrap.getWidth() : screenPx);
             if (fullscreen) panelPx = screenPx - dp(16);
-            float scale = desktopMode ? 1f
-                : Math.max(0.12f, Math.min(1f, (float) panelPx / screenPx));
+            // Desktop too: lay out at desktop width, scale whole page in.
+            int layoutW0 = desktopMode ? Math.max(screenPx, dp(980)) : screenPx;
+            float scale = Math.max(0.08f, Math.min(1f, (float) panelPx / layoutW0));
             // Web area height: panel height minus chrome (header/url/tools/
             // tabs/status), measured once layout is known.
             int panelH = (lp != null && lp.height > 0) ? lp.height
@@ -300,9 +303,8 @@ public class BrowserTool {
             if (panelWrap.getHeight() > 0 && webWrap.getHeight() > 0)
                 chrome = Math.max(dp(120), panelWrap.getHeight() - webWrap.getHeight());
             int webAreaH = Math.max(dp(120), panelH - chrome);
-            int layoutW = desktopMode ? ViewGroup.LayoutParams.MATCH_PARENT : screenPx;
-            int layoutH = desktopMode ? ViewGroup.LayoutParams.MATCH_PARENT
-                    : Math.round(webAreaH / scale);
+            int layoutW = layoutW0;
+            int layoutH = Math.round(webAreaH / scale);
             for (WebView w : tabs) {
                 ViewGroup.LayoutParams wlp = w.getLayoutParams();
                 if (wlp == null) continue;
@@ -374,9 +376,15 @@ public class BrowserTool {
         +"var tries=0;var t=setInterval(function(){tries++;"
         +"if(tries>40){clearInterval(t);return;}"
         +"try{"
-        +"if(location.pathname.indexOf('/results')===0){"
-        +"var a=document.querySelector('a[href*=\"/watch?v=\"]');"
-        +"if(a){clearInterval(t);window.__chatmAutoplay=false;a.click();}return;}"
+        +"if(location.pathname.indexOf('/results')===0||location.pathname.indexOf('/search')>=0||location.search.indexOf('search_query')>=0){"
+        +"var a=document.querySelector('a[href*=\"/watch?v=\"],a[href*=\"/video/\"],a[href*=\"/reel/\"]');"
+        +"var v0=document.querySelector('video');"
+        +"if(v0&&!v0.paused){clearInterval(t);return;}"
+        +"if(a&&location.hostname.indexOf('youtube')>=0){clearInterval(t);window.__chatmAutoplay=false;a.click();return;}"
+        +"if(v0){var p0=v0.play();if(p0&&p0.catch)p0.catch(function(){});return;}}"
+        +"if(location.hostname.indexOf('youtube')>=0&&location.pathname==='/'){"
+        +"var h=document.querySelector('a[href*=\"/watch?v=\"]');"
+        +"if(h){clearInterval(t);window.__chatmAutoplay=false;h.click();}return;}"
         +"var v=document.querySelector('video');"
         +"if(v){if(!v.paused){clearInterval(t);return;}"
         +"var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});"
@@ -385,12 +393,84 @@ public class BrowserTool {
         +"}catch(e){}},250);return 'ok';})()";
     private void maybeAutoplay(WebView v, String url){
         if(!pendingAutoplay || v != web || url == null) return;
-        if(url.contains("youtube.com/results") || url.contains("youtube.com/watch")
-                || url.contains("youtu.be/")){
-            try{ v.evaluateJavascript(AUTOPLAY_JS,null); }catch(Exception ignored){}
-            if(url.contains("/watch") || url.contains("youtu.be/"))
-                pendingAutoplay = false;
-        }
+        try{ v.evaluateJavascript(AUTOPLAY_JS,null); }catch(Exception ignored){}
+        if(url.contains("/watch") || url.contains("youtu.be/"))
+            pendingAutoplay = false;
+    }
+    public String currentUrl(){ return web == null ? "" : (web.getUrl() == null ? "" : web.getUrl()); }
+    /** Instant open from a one-line chat command: no AI round-trip. */
+    public void openInstant(String url, boolean play, String status){
+        showPanel();
+        setUserControl(false);
+        pendingAutoplay = play;
+        if(statusView != null && status != null) statusView.setText(status);
+        pageLoading = true;
+        web.loadUrl(normalizeUrl(url));
+    }
+    /** Play whatever is already open (first result / current video). */
+    public void playCurrent(){
+        showPanel();
+        setUserControl(false);
+        pendingAutoplay = true;
+        if(statusView != null) statusView.setText("▶ চালাচ্ছি…");
+        try{ web.evaluateJavascript(AUTOPLAY_JS,null); }catch(Exception ignored){}
+    }
+    public void pauseCurrent(){
+        try{ web.evaluateJavascript(
+            "window.__chatmAllowPause=true;window.__chatmWasPlaying=false;"
+            +"document.querySelectorAll('video,audio').forEach(function(v){v.pause();});'ok'",
+            null); }catch(Exception ignored){}
+        if(statusView != null) statusView.setText("⏸️ থামানো হয়েছে");
+    }
+    /** Open a login page and try: user gets touch control at once (only
+     *  they can type password/OTP/CAPTCHA); probe reports the real state:
+     *  logged_in / password / captcha / qr / unknown. */
+    public void openLogin(final String site, String url, final LoginListener listener){
+        showPanel();
+        pendingAutoplay = false;
+        pageLoading = true;
+        web.loadUrl(normalizeUrl(url));
+        setUserControl(true);
+        if(statusView != null) statusView.setText("🔐 " + site + " login — password তুমি নিজে দাও");
+        final int token = ++loginToken;
+        final int[] tries = {0};
+        final Runnable[] probe = new Runnable[1];
+        probe[0] = new Runnable(){ public void run(){
+            if(token != loginToken || listener == null) return;
+            tries[0]++;
+            final String js = "(function(){try{"
+                +"var t=(document.body?document.body.innerText:'').toLowerCase();"
+                +"var pw=document.querySelector('input[type=password]');"
+                +"var cap=document.querySelector('iframe[src*=recaptcha],iframe[src*=hcaptcha],.g-recaptcha')"
+                +"||t.indexOf('verify you are human')>=0||t.indexOf('i am not a robot')>=0;"
+                +"var qr=t.indexOf('scan the qr')>=0||t.indexOf('scan qr')>=0||t.indexOf('qr code')>=0&&t.indexOf('whatsapp')>=0;"
+                +"var meta=document.querySelector('meta[name=user-login]');"
+                +"var out=t.indexOf('sign out')>=0||t.indexOf('log out')>=0||t.indexOf('logout')>=0;"
+                +"var u=location.href.toLowerCase();"
+                +"var loginUrl=u.indexOf('login')>=0||u.indexOf('signin')>=0||u.indexOf('sign_in')>=0||u.indexOf('/auth')>=0;"
+                +"if(cap)return 'captcha'; if(qr)return 'qr';"
+                +"if((meta&&meta.content)||out)return 'logged_in';"
+                +"if(pw)return 'password';"
+                +"var si=t.indexOf('sign in')>=0||t.indexOf('log in')>=0||t.indexOf('login')>=0;"
+                +"if(si&&document.readyState==='complete')return 'password';"
+                +"if(!loginUrl&&document.readyState==='complete')return 'logged_in';"
+                +"return 'loading';}catch(e){return 'loading';}})()";
+            try{ web.evaluateJavascript(js, new ValueCallback<String>(){
+                public void onReceiveValue(String value){
+                    if(token != loginToken) return;
+                    String state = value == null ? "loading"
+                        : value.replace("\"","");
+                    if("loading".equals(state) && tries[0] < 7){
+                        handler.postDelayed(probe[0], 1500); return;
+                    }
+                    if("loading".equals(state)) state = "unknown";
+                    listener.onLoginState(site, state, currentUrl());
+                }}); }catch(Exception e){
+                if(tries[0] < 7) handler.postDelayed(probe[0], 1500);
+                else listener.onLoginState(site, "unknown", currentUrl());
+            }
+        }};
+        handler.postDelayed(probe[0], 1800);
     }
     /** Auto-open YouTube search (or home) and optionally play first result.
      *  Called directly from chat intent detection - no manual step. */
@@ -658,6 +738,16 @@ public class BrowserTool {
         };
         panelWrap.setLayoutParams(plp);
         panelWrap.setElevation(dp(12));
+        // Exact fit on every real layout change (resize/fullscreen/rotate):
+        // whole page scaled into the window, never cropped.
+        panelWrap.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            public void onLayoutChange(View v, int l, int t, int r, int bo,
+                    int ol, int ot, int orr, int ob) {
+                if (!minimized && browserOpen
+                        && (r - l != orr - ol || bo - t != ob - ot))
+                    fitPageSoon();
+            }
+        });
         panelWrap.addView(panel);
         TextView grip = label("⤡", 18, HINT, true);
         grip.setGravity(Gravity.CENTER);

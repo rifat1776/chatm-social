@@ -503,6 +503,31 @@ public class GeminiClient {
         }
     }
 
+    /** Synchronous plain-text generation (PDF/SRT/TTS content, file edit). */
+    public String generateText(String prompt, String system) throws Exception {
+        final String[] out = {""};
+        final String[] err = {null};
+        JSONArray contents = new JSONArray();
+        JSONObject user = new JSONObject();
+        user.put("role", "user");
+        JSONArray parts = new JSONArray();
+        parts.put(new JSONObject().put("text", prompt));
+        user.put("parts", parts);
+        contents.put(user);
+        streamChat(contents, system, null, "low", new Callback() {
+            public void onTextDelta(String d, String full) {}
+            public void onStatus(String m) {}
+            public void onTryingModel(String m, boolean f) {}
+            public void onComplete(String full, List<JSONObject> calls,
+                                   String model, JSONArray raw) { out[0] = full; }
+            public void onError(String message, int code) { err[0] = message; }
+        });
+        if (err[0] != null) throw new Exception(err[0]);
+        if (out[0] == null || out[0].trim().isEmpty())
+            throw new Exception("খালি উত্তর এসেছে");
+        return out[0].trim();
+    }
+
     /** Cloudflare FLUX image via server POST /image. Returns image bytes. */
     public static byte[] generateImage(String prompt) throws Exception {
         HttpURLConnection conn = null;

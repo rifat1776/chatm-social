@@ -43,9 +43,19 @@ import android.text.TextWatcher;
 import android.text.method.LinkMovementMethod;
 import android.text.util.Linkify;
 import android.database.Cursor;
+import android.graphics.pdf.PdfDocument;
+import android.os.Environment;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.graphics.Outline;
 import android.media.MediaMetadataRetriever;
 import android.provider.OpenableColumns;
+import android.provider.MediaStore;
+import android.content.ContentValues;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import android.view.ViewOutlineProvider;
 import android.util.Base64;
 import android.view.Gravity;
@@ -91,6 +101,7 @@ public class MainActivity extends Activity {
     private static final int REQ_VOICE_INTENT = 104;
     private static final int REQ_MEDIA = 105;
     private static final int REQ_NOTIF = 106;
+    private static final int REQ_CHAT_FILE = 107;
 
     private static final String[] PLATFORMS = {"Facebook", "Messenger", "YouTube", "Instagram", "TikTok", "X", "Telegram"};
     private static final String[] PLATFORM_ICONS = {"f", "💬", "▶", "◎", "♪", "𝕏", "✈"};
@@ -138,6 +149,12 @@ public class MainActivity extends Activity {
     private TextView attachLabel;
     private byte[] pendingImage;
     private String pendingImageMime;
+    private String pendingFileName = "";
+    private String pendingFileText = null;
+    private String pendingFileMime = "";
+    private TextToSpeech tts;
+    private boolean ttsReady;
+    private String queuedTtsText, queuedTtsName, queuedTtsCaption, queuedTtsHistKey;
     private boolean pendingJsonMode;
     private SpeechRecognizer recognizer;
     private Button micButton;
@@ -212,6 +229,7 @@ public class MainActivity extends Activity {
             if (!isKnownModel(saved)) ed.putString("gemini_model", "auto");
             ed.apply();
         }
+        prefs.edit().remove("mcp_manual_token").apply(); // keys live in app/server, never typed
         loadConversations();
         loadMcpToolsCache();
         // Pre-warm MCP tools cache in background so first chat is fast.
@@ -421,23 +439,25 @@ public class MainActivity extends Activity {
     private LinearLayout compactCard() {
         LinearLayout c = card();
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(CARD_COLOR);
-        bg.setStroke(dp(1), CARD_STROKE);
-        bg.setCornerRadius(dp(16));
+        bg.setColors(new int[]{0xFF2E2160, 0xFF262052, 0xFF33184F});
+        bg.setOrientation(GradientDrawable.Orientation.TL_BR);
+        bg.setStroke(dp(1), 0xFF6D5BD0);
+        bg.setCornerRadius(dp(22));
         c.setBackground(bg);
-        c.setPadding(dp(10), dp(7), dp(10), dp(7));
+        c.setElevation(dp(4));
+        c.setPadding(dp(16), dp(14), dp(16), dp(14));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, dp(2), 0, dp(2));
+        lp.setMargins(0, dp(5), 0, dp(5));
         c.setLayoutParams(lp);
         return c;
     }
 
     private Button compactButton(Button b) {
-        b.setTextSize(13);
+        b.setTextSize(14);
         b.setMinHeight(0);
         b.setMinimumHeight(0);
-        b.setPadding(dp(10), dp(6), dp(10), dp(6));
+        b.setPadding(dp(12), dp(9), dp(12), dp(9));
         return b;
     }
 
@@ -449,8 +469,8 @@ public class MainActivity extends Activity {
     }
 
     private TextView compactLabel(String label) {
-        TextView t = text(label, 12, 0xFFD8D2F5, true);
-        t.setPadding(0, dp(5), 0, dp(2));
+        TextView t = text(label, 13, 0xFFD8D2F5, true);
+        t.setPadding(0, dp(8), 0, dp(3));
         return t;
     }
 
@@ -681,7 +701,8 @@ public class MainActivity extends Activity {
         allMid.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         allMid.addView(text("Chat", 20, LIGHT_TEXT, true));
-        allMid.addView(text("সব chat · সব প্ল্যাটফর্ম · browser", 14, 0xFFB8B2D9, false));
+        allMid.addView(text("Image · PDF · Browser · SRT · TTS", 14, 0xFFB8B2D9, true));
+        allMid.addView(text("ছবি, PDF, browse করো — আরও অনেক কিছু", 13, 0xFFB8B2D9, false));
         allRow.addView(allMid);
         all.addView(allRow);
         all.setOnClickListener(new View.OnClickListener() {
@@ -692,6 +713,7 @@ public class MainActivity extends Activity {
             }
         });
         root.addView(all);
+        root.addView(telegramJoinCard());
 
         // Small MCP status line (Settings lives in the bottom tab, not in this list)
         boolean mcpOn = mcpConnected();
@@ -760,55 +782,73 @@ public class MainActivity extends Activity {
         LinearLayout c = card();
         c.setGravity(Gravity.CENTER_HORIZONTAL);
         ImageView avatar = avatarView(136);
-        avatar.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { pickImage(REQ_PROFILE_PIC); }
-        });
         c.addView(avatar);
-        Button picBtn = primaryButton("📷  প্রোফাইল পিক দাও");
-        picBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { pickImage(REQ_PROFILE_PIC); }
+        // Read-only nameplate (standard profile pattern): tapping the name
+        // or avatar does NOT edit. Editing lives behind Edit profile.
+        String plate = prefs.getString("custom_name", "");
+        TextView namePlate = text(plate == null || plate.trim().isEmpty()
+                ? "ChatM Social" : plate.trim(), 26, LIGHT_TEXT, true);
+        namePlate.setGravity(Gravity.CENTER);
+        namePlate.setPadding(0, dp(14), 0, dp(2));
+        c.addView(namePlate);
+        TextView plateSub = text("Name plate — অ্যাপের হেডারে এই নামই দেখাবে",
+                13, 0xFFB8B2D9, false);
+        plateSub.setGravity(Gravity.CENTER);
+        plateSub.setPadding(0, 0, 0, dp(14));
+        c.addView(plateSub);
+        Button editProfile = primaryButton("✏️  Edit profile");
+        editProfile.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showEditProfileDialog(); }
         });
-        c.addView(picBtn);
-
-        TextView plateLabel = text("Name plate — এই নামটা অ্যাপের হেডারে show করবে", 15, 0xFFD8D2F5, true);
-        plateLabel.setPadding(0, dp(18), 0, dp(6));
-        c.addView(plateLabel);
-        final EditText nameInput = new EditText(this);
-        nameInput.setHint("যেমন: Rifat");
-        final String[] savedName = new String[]{prefs.getString("custom_name", "")};
-        nameInput.setText(savedName[0]);
-        nameInput.setTextSize(18);
-        c.addView(styleInput(nameInput));
-        final TextView preview = text("Preview: হেডারে দেখাবে “" + appDisplayName() + "”", 14, 0xFFB8B2D9, false);
-        preview.setPadding(0, dp(8), 0, dp(12));
-        c.addView(preview);
-
-        final Button save = primaryButton("Save");
-        // Save বাটন শুধু নাম বদলালে দেখাবে; Save হয়ে গেলে লুকিয়ে যাবে।
-        save.setVisibility(nameInput.getText().toString().trim().equals(savedName[0].trim())
-                ? View.GONE : View.VISIBLE);
-        nameInput.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
-            public void onTextChanged(CharSequence s, int start, int before, int count) { }
-            public void afterTextChanged(Editable s) {
-                save.setVisibility(s.toString().trim().equals(savedName[0].trim())
-                        ? View.GONE : View.VISIBLE);
-            }
-        });
-        save.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                savedName[0] = nameInput.getText().toString().trim();
-                prefs.edit().putString("custom_name", savedName[0]).apply();
-                save.setVisibility(View.GONE);
-                preview.setText("Preview: হেডারে দেখাবে “" + appDisplayName() + "”");
-                Toast.makeText(MainActivity.this, "Save হয়েছে ✅", Toast.LENGTH_SHORT).show();
-            }
-        });
-        c.addView(save);
+        c.addView(editProfile);
         root.addView(c);
         root.addView(profileChannelsCard());
         root.addView(profileMenuCard());
         setTabContent(scroll, "profile");
+    }
+
+    /** Separate edit flow: name field + photo, Cancel/Save. After Save the
+     *  profile returns to the fixed read-only nameplate (no Save option). */
+    private void showEditProfileDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(10), dp(18), dp(4));
+        box.addView(compactLabel("Name plate"));
+        final EditText nameInput = new EditText(this);
+        nameInput.setHint("যেমন: Rifat");
+        nameInput.setText(prefs.getString("custom_name", ""));
+        nameInput.setTextSize(18);
+        box.addView(styleInput(nameInput));
+        Button picBtn = compactButton(lightButton("📷  প্রোফাইল পিক বদলাও", LIGHT_TEXT));
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pp.setMargins(0, dp(12), 0, 0);
+        picBtn.setLayoutParams(pp);
+        box.addView(picBtn);
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("✏️ Edit profile")
+                .setView(box)
+                .setNegativeButton("বাতিল", null)
+                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        prefs.edit().putString("custom_name",
+                                nameInput.getText().toString().trim()).apply();
+                        Toast.makeText(MainActivity.this, "Save হয়েছে ✅",
+                                Toast.LENGTH_SHORT).show();
+                        showProfile();
+                    }
+                }).create();
+        picBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                // Save the typed name first so the picker round-trip
+                // (which redraws the profile) does not lose it.
+                prefs.edit().putString("custom_name",
+                        nameInput.getText().toString().trim()).apply();
+                dialog.dismiss();
+                pickImage(REQ_PROFILE_PIC);
+            }
+        });
+        dialog.show();
     }
 
     private Button backButton() {
@@ -832,6 +872,70 @@ public class MainActivity extends Activity {
         startActivityForResult(intent, requestCode);
     }
 
+    // Telegram channel join card (Home + Settings): prominent, attractive.
+    private View telegramJoinCard() {
+        LinearLayout c = card();
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColors(new int[]{0xFF0E7CC4, 0xFF229ED9, 0xFF37B6F2});
+        bg.setOrientation(GradientDrawable.Orientation.TL_BR);
+        bg.setCornerRadius(dp(22));
+        bg.setStroke(dp(1), 0xFF7DD3FC);
+        c.setBackground(bg);
+        c.setElevation(dp(6));
+        c.setPadding(dp(18), dp(16), dp(18), dp(16));
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView icon = text("✈", 26, 0xFF0E7CC4, true);
+        icon.setGravity(Gravity.CENTER);
+        GradientDrawable iconBg = new GradientDrawable();
+        iconBg.setShape(GradientDrawable.OVAL);
+        iconBg.setColor(0xFFFFFFFF);
+        icon.setBackground(iconBg);
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(54), dp(54)));
+        row.addView(icon);
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        mid.setPadding(dp(14), 0, dp(8), 0);
+        mid.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        mid.addView(text("📣 Telegram Channel-এ Join করো!", 19, Color.WHITE, true));
+        mid.addView(text("App-এর বিস্তারিত, tutorial আর নতুন update সবার আগে পাও", 13, 0xFFE0F2FE, false));
+        mid.addView(text("@chatmsocial", 14, Color.WHITE, true));
+        row.addView(mid);
+        c.addView(row);
+        Button join = new Button(this);
+        join.setText("✈  এখনই Join করো");
+        join.setTextColor(0xFF0E7CC4);
+        join.setTextSize(16);
+        join.setTypeface(Typeface.DEFAULT_BOLD);
+        join.setAllCaps(false);
+        GradientDrawable jbg = new GradientDrawable();
+        jbg.setColor(0xFFFFFFFF);
+        jbg.setCornerRadius(dp(16));
+        join.setBackground(jbg);
+        join.setPadding(dp(14), dp(11), dp(14), dp(11));
+        LinearLayout.LayoutParams jlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        jlp.setMargins(0, dp(12), 0, 0);
+        join.setLayoutParams(jlp);
+        View.OnClickListener open = new View.OnClickListener() {
+            public void onClick(View v) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW,
+                            Uri.parse("https://t.me/chatmsocial")));
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Telegram খোলা গেল না",
+                            Toast.LENGTH_SHORT).show();
+                }
+            }
+        };
+        join.setOnClickListener(open);
+        c.addView(join);
+        c.setOnClickListener(open);
+        return c;
+    }
+
     // ---------- Settings ----------
     private void showSettings() {
         currentScreen = "settings";
@@ -839,11 +943,12 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         LinearLayout root = rootLayout();
         scroll.addView(root);
-        root.addView(text("Settings", 22, LIGHT_TEXT, true));
+        root.addView(text("⚙️ Settings", 27, LIGHT_TEXT, true));
         root.addView(settingsProfileCard());
+        root.addView(telegramJoinCard());
         root.addView(sectionHeader("AI"));
         LinearLayout c = compactCard();
-        c.addView(text("AI", 16, LIGHT_TEXT, true));
+        c.addView(text("🤖 AI", 19, LIGHT_TEXT, true));
         c.addView(compactLabel("Model"));
         final Spinner modelSpinner = styleSpinner(new Spinner(this), MODEL_LABELS);
         String savedModel = prefs.getString("gemini_model", "auto");
@@ -875,21 +980,33 @@ public class MainActivity extends Activity {
         approval.setChecked(prefs.getBoolean("require_approval", true));
         c.addView(styleSwitch(approval));
 
+        // Settings auto-save on change; the only button is AI Testing.
+        android.widget.AdapterView.OnItemSelectedListener autoSave =
+            new android.widget.AdapterView.OnItemSelectedListener() {
+                public void onItemSelected(android.widget.AdapterView<?> a,
+                        View v, int pos, long id) {
+                    saveSettings(modelSpinner, thinkSpinner, thinkLevels,
+                            grounding, approval);
+                }
+                public void onNothingSelected(android.widget.AdapterView<?> a) {}
+            };
+        modelSpinner.setOnItemSelectedListener(autoSave);
+        thinkSpinner.setOnItemSelectedListener(autoSave);
+        CompoundButton.OnCheckedChangeListener autoSaveSw =
+            new CompoundButton.OnCheckedChangeListener() {
+                public void onCheckedChanged(CompoundButton b, boolean c) {
+                    saveSettings(modelSpinner, thinkSpinner, thinkLevels,
+                            grounding, approval);
+                }
+            };
+        grounding.setOnCheckedChangeListener(autoSaveSw);
+        approval.setOnCheckedChangeListener(autoSaveSw);
+
         final TextView status = text("", 13, 0xFFD8D2F5, true);
         status.setPadding(0, dp(8), 0, dp(4));
         c.addView(status);
 
-        Button save = compactButton(primaryButton("Save"));
-        save.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                saveSettings(modelSpinner, thinkSpinner,
-                        thinkLevels, grounding, approval);
-                status.setText("✅ Save হয়েছে");
-            }
-        });
-        c.addView(save);
-
-        Button test = compactButton(primaryButton("🔌  Test Connection"));
+        Button test = compactButton(primaryButton("🧪  AI Testing"));
         LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tLp.setMargins(0, dp(6), 0, 0);
@@ -899,7 +1016,7 @@ public class MainActivity extends Activity {
                 saveSettings(modelSpinner, thinkSpinner,
                         thinkLevels, grounding, approval);
                 final String model = prefs.getString("gemini_model", "auto");
-                status.setText("Testing…");
+                status.setText("কাজ চলছে");
                 new Thread(new Runnable() {
                     public void run() {
                         try {
@@ -908,13 +1025,13 @@ public class MainActivity extends Activity {
                             String reply = client.testConnection();
                             prefs.edit().putString("last_working_model",
                                     client.lastModelUsed).apply();
-                            final String msg = "✅ সফল";
+                            final String msg = "কাজ চলছে";
                             runOnUiThread(new Runnable() {
                                 public void run() { status.setText(msg); }
                             });
                         } catch (final Exception e) {
                             runOnUiThread(new Runnable() {
-                                public void run() { status.setText("❌ ব্যর্থ"); }
+                                public void run() { status.setText("কাজ চলছে না"); }
                             });
                         }
                     }
@@ -927,7 +1044,7 @@ public class MainActivity extends Activity {
         // ----- MCP configuration (Rizamo free / Custom) -----
         root.addView(sectionHeader("MCP Connection"));
         LinearLayout m = compactCard();
-        m.addView(text("MCP Configuration — Rizamo", 16, LIGHT_TEXT, true));
+        m.addView(text("🔌 MCP Configuration — Rizamo", 19, LIGHT_TEXT, true));
         final TextView mcpNote = text("", 12, 0xFFB8B2D9, false);
         mcpNote.setPadding(0, dp(2), 0, 0);
         m.addView(mcpNote);
@@ -942,12 +1059,6 @@ public class MainActivity extends Activity {
         mcpStatus.setPadding(0, dp(8), 0, dp(4));
 
         final Button connectBtn = compactButton(primaryButton(""));
-        final TextView tokenLabel = text("", 13, 0xFFD8D2F5, true);
-        tokenLabel.setPadding(0, dp(8), 0, dp(3));
-        final EditText tokenInput = new EditText(this);
-        tokenInput.setInputType(InputType.TYPE_CLASS_TEXT
-                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        tokenInput.setText(prefs.getString("mcp_manual_token", ""));
 
         // Preset chips: one tap fills the server URL + labels.
         LinearLayout presetRow = new LinearLayout(this);
@@ -972,10 +1083,9 @@ public class MainActivity extends Activity {
                     String url = MCP_PRESET_URLS[idx];
                     if (!url.isEmpty()) mcpUrlInput.setText(url);
                     saveMcpUrl(mcpUrlInput);
-                    tokenInput.setText(prefs.getString("mcp_manual_token", ""));
                     prefs.edit().putString("mcp_preset", MCP_PRESET_KEYS[idx]).apply();
                     applyMcpPresetLabels(presetBtns, MCP_PRESET_KEYS[idx],
-                            mcpNote, connectBtn, tokenLabel, tokenInput);
+                            mcpNote, connectBtn);
                     mcpStatus.setText(mcpStatusText());
                 }
             });
@@ -983,8 +1093,7 @@ public class MainActivity extends Activity {
             presetRow.addView(chip);
         }
         m.addView(presetRow);
-        applyMcpPresetLabels(presetBtns, mcpPreset(), mcpNote, connectBtn,
-                tokenLabel, tokenInput);
+        applyMcpPresetLabels(presetBtns, mcpPreset(), mcpNote, connectBtn);
 
         m.addView(compactLabel("MCP Server URL"));
         m.addView(compactInput(mcpUrlInput));
@@ -999,19 +1108,7 @@ public class MainActivity extends Activity {
         });
         m.addView(connectBtn);
 
-        Button testMcp = compactButton(primaryButton("🧪  Test MCP"));
-        LinearLayout.LayoutParams tmLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tmLp.setMargins(0, dp(6), 0, 0);
-        testMcp.setLayoutParams(tmLp);
-        testMcp.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                saveMcpUrl(mcpUrlInput);
-                mcpStatus.setText("Testing…");
-                testMcpConnection(mcpStatus);
-            }
-        });
-        m.addView(testMcp);
+
 
         if (mcpConnected()) {
             Button disconnectBtn = compactButton(lightButton("MCP Disconnect", 0xFFFCA5A5));
@@ -1025,24 +1122,6 @@ public class MainActivity extends Activity {
             m.addView(disconnectBtn);
         }
 
-        m.addView(tokenLabel);
-        m.addView(compactInput(tokenInput));
-        Button saveToken = compactButton(primaryButton("API Key Save করো"));
-        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        stLp.setMargins(0, dp(6), 0, 0);
-        saveToken.setLayoutParams(stLp);
-        saveToken.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                saveMcpUrl(mcpUrlInput);
-                prefs.edit().putString("mcp_manual_token",
-                        tokenInput.getText().toString().trim()).apply();
-                mcpStatus.setText(mcpStatusText());
-                Toast.makeText(MainActivity.this, "✅ Save হয়েছে",
-                        Toast.LENGTH_SHORT).show();
-            }
-        });
-        m.addView(saveToken);
         root.addView(m);
         root.addView(sectionHeader("Notifications"));
         root.addView(notificationsCard());
@@ -1056,7 +1135,7 @@ public class MainActivity extends Activity {
         root.addView(updateCard());
         root.addView(sectionHeader("About"));
         LinearLayout about = compactCard();
-        about.addView(text("ChatM Social  v4.3", 15, LIGHT_TEXT, true));
+        about.addView(text("ChatM Social  v4.7", 16, LIGHT_TEXT, true));
         about.addView(text(mcpConnected() ? "✅ Connect হয়েছে" : "○ Disconnect হয়েছে",
                 13, 0xFFB8B2D9, false));
         root.addView(about);
@@ -1267,8 +1346,7 @@ public class MainActivity extends Activity {
 
     /** Updates preset chip highlight + note/connect/token labels in place. */
     private void applyMcpPresetLabels(Button[] presetBtns, String preset,
-                                      TextView note, Button connectBtn,
-                                      TextView tokenLabel, EditText tokenInput) {
+                                      TextView note, Button connectBtn) {
         for (int i = 0; i < presetBtns.length; i++) {
             boolean selected = MCP_PRESET_KEYS[i].equals(preset);
             GradientDrawable bg = new GradientDrawable();
@@ -1284,15 +1362,10 @@ public class MainActivity extends Activity {
             presetBtns[i].setBackground(bg);
             presetBtns[i].setPadding(dp(8), dp(6), dp(8), dp(6));
         }
-        String name = "rizamo".equals(preset) ? "Rizamo" : "Custom MCP";
         if ("rizamo".equals(preset)) {
-            note.setText("Free: ২টা account, unlimited post");
-            tokenLabel.setText("API Key (optional)");
-            tokenInput.setHint("rz_live_…");
+            note.setText("Free: ২টা account, unlimited post · API key লাগবে না");
         } else {
-            note.setText("যেকোনো MCP server URL দাও");
-            tokenLabel.setText("API Key (optional)");
-            tokenInput.setHint("API key paste করো");
+            note.setText("যেকোনো MCP server URL দাও · Connect-এ login হবে, API key লাগবে না");
         }
         connectBtn.setText(mcpConnected() ? "🔄  আবার Connect" : "🔌  MCP Connect");
     }
@@ -3655,7 +3728,7 @@ public class MainActivity extends Activity {
             c.addView(t);
         }
         if (!any) c.addView(text(mcpConnected()
-                ? "Channel list এখনো আসেনি — Settings-এ Test MCP করো।"
+                ? "Channel list এখনো আসেনি — Settings-এ MCP Connect করো।"
                 : "○ Disconnect হয়েছে — Settings থেকে MCP Connect করো।",
                 14, 0xFFB8B2D9, false));
         return c;
@@ -3764,7 +3837,7 @@ public class MainActivity extends Activity {
     }
     private View privacyCard() {
         LinearLayout c = compactCard();
-        c.addView(text("AI server দিয়ে চলে, কোনো API key লাগে না। MCP token শুধু এই ফোনেই থাকে। Draft, inbox cache আর analytics history-ও ফোনেই save হয়।",
+        c.addView(text("AI server দিয়ে চলে, কোনো API key লাগে না — key app/server-এর ভেতরেই আছে। Draft, inbox cache আর analytics history-ও ফোনেই save হয়।",
                 13, 0xFFD8D2F5, false));
         Button clear = compactButton(lightButton("Local data মুছে ফেলো", 0xFFFCA5A5));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -3986,9 +4059,9 @@ public class MainActivity extends Activity {
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        Button attach = roundButton("🖼️");
+        Button attach = roundButton("＋");
         attach.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { pickImage(REQ_CHAT_IMAGE); }
+            public void onClick(View v) { showAttachMenu(); }
         });
         inputRow.addView(attach);
 
@@ -4021,7 +4094,7 @@ public class MainActivity extends Activity {
         send.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 String msg = chatInput.getText().toString().trim();
-                if (msg.isEmpty() && pendingImage == null) return;
+                if (msg.isEmpty() && pendingImage == null && pendingFileText == null) return;
                 chatInput.setText("");
                 clearVoiceDraft();
                 sendMessage(msg);
@@ -4387,7 +4460,35 @@ public class MainActivity extends Activity {
                 }
                 // functionResponse parts are tool results — not shown as bubbles
             }
-            if (sb.length() > 0) addBubble(sb.toString(), "user".equals(role), i);
+            String txt = sb.toString();
+            if (txt.startsWith("[[chatm-file:")) {
+                int end = txt.indexOf("]]");
+                if (end > 13) {
+                    String inside = txt.substring(13, end);
+                    String fn = inside.contains("|")
+                            ? inside.substring(0, inside.indexOf('|')) : inside;
+                    String cap = txt.substring(end + 2).trim();
+                    File f = new File(genDir(), fn);
+                    if (f.exists()) { addFileBubble(f, cap); continue; }
+                    if (!cap.isEmpty()) addBubble(cap, false, i);
+                    continue;
+                }
+            }
+            if (txt.startsWith("[[chatm-img:")) {
+                int end = txt.indexOf("]]");
+                if (end > 12) {
+                    String fn = txt.substring(12, end);
+                    String cap = txt.substring(end + 2).trim();
+                    try {
+                        File f = new File(new File(getFilesDir(), "gen-images"), fn);
+                        Bitmap b = BitmapFactory.decodeFile(f.getAbsolutePath());
+                        if (b != null) { addImageBubble(b, cap, f); continue; }
+                    } catch (Exception ignored) {}
+                    if (!cap.isEmpty()) addBubble(cap, false, i);
+                    continue;
+                }
+            }
+            if (sb.length() > 0) addBubble(txt, "user".equals(role), i);
         }
     }
 
@@ -4594,7 +4695,7 @@ public class MainActivity extends Activity {
         }
         lastCardLinks.clear();
         lastCardTitles.clear();
-        addBubble(msg.isEmpty() ? "🖼️ (ছবি পাঠানো হয়েছে)" : msg, true, history().length());
+        addBubble(msg.isEmpty() ? (pendingFileText != null ? "📎 " + pendingFileName : "🖼️ (ছবি পাঠানো হয়েছে)") : msg, true, history().length());
         try {
             JSONObject userTurn = new JSONObject();
             userTurn.put("role", "user");
@@ -4607,7 +4708,14 @@ public class MainActivity extends Activity {
                 pendingImage = null;
                 attachLabel.setText("");
             }
-            parts.put(new JSONObject().put("text", msg.isEmpty() ? "এই ছবিটা দেখো" : msg));
+            String histText = msg.isEmpty() ? "এই ছবিটা দেখো" : msg;
+            if (pendingFileText != null && !pendingFileText.trim().isEmpty()) {
+                String cap = pendingFileText.length() > 30000
+                        ? pendingFileText.substring(0, 30000) : pendingFileText;
+                histText = histText + "\n\n[Attached file: " + pendingFileName
+                        + "]\n```\n" + cap + "\n```";
+            }
+            parts.put(new JSONObject().put("text", histText));
             userTurn.put("parts", parts);
             history().put(userTurn);
             touchConversation(msg);
@@ -4615,32 +4723,837 @@ public class MainActivity extends Activity {
             addBubble("❌ " + e.getMessage(), false);
             return;
         }
+        if (pendingFileText != null && tryGenerateOrEditFile(msg)) return;
+        if (tryExplicitGenerate(msg)) return;
+        if (tryFollowUpAction(msg)) return;
         if (tryGenerateImage(msg)) return;
         if (tryAutoBrowse(msg)) return;
+        if (tryGenerateOrEditFile(msg)) return;
+        clearPendingFile();
         callGemini(0);
     }
 
+
+    // ---------- Generate anything: PDF / SRT / TTS / TXT + file edit ----------
+    // Every generated thing is a RAW file in files/gen-files with
+    // Download (Downloads/ChatM) + Share + Open buttons in chat, and it
+    // stays in history. Attached/generated file can be edited in chat:
+    // keep the specified part exactly, fix the rest.
+
+    private File genDir() {
+        File d = new File(getFilesDir(), "gen-files");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private String mimeForExt(String ext) {
+        if ("pdf".equals(ext)) return "application/pdf";
+        if ("srt".equals(ext)) return "application/x-subrip";
+        if ("wav".equals(ext)) return "audio/wav";
+        if ("mp3".equals(ext)) return "audio/mpeg";
+        if ("jpg".equals(ext) || "jpeg".equals(ext)) return "image/jpeg";
+        if ("png".equals(ext)) return "image/png";
+        if ("md".equals(ext)) return "text/markdown";
+        if ("csv".equals(ext)) return "text/csv";
+        if ("json".equals(ext)) return "application/json";
+        return "text/plain";
+    }
+
+    private String extOf(String name) {
+        if (name == null) return "txt";
+        int i = name.lastIndexOf('.');
+        return i >= 0 ? name.substring(i + 1).toLowerCase(Locale.US) : "txt";
+    }
+
+    private void rememberGenerated(File f, String contentText) {
+        prefs.edit().putString("last_gen_name", f.getName()).apply();
+        if (contentText != null) {
+            try {
+                FileOutputStream out = new FileOutputStream(
+                        new File(genDir(), f.getName() + ".content.txt"));
+                out.write(contentText.getBytes("UTF-8")); out.close();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private String lastGeneratedText() {
+        String name = prefs.getString("last_gen_name", "");
+        if (name.isEmpty()) return null;
+        try {
+            File side = new File(genDir(), name + ".content.txt");
+            File src = side.exists() ? side : new File(genDir(), name);
+            if (!src.exists() || src.length() > 512000) return null;
+            return readFileText(src);
+        } catch (Exception e) { return null; }
+    }
+
+    private String readFileText(File f) throws Exception {
+        FileInputStream in = new FileInputStream(f);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192]; int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        in.close();
+        return new String(out.toByteArray(), "UTF-8");
+    }
+
+
+    /** Animated generation percent on a bubble until view removed/text changed. */
+    private void animatePercent(final TextView tv, final String label) {
+        final int[] pct = {0};
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.post(new Runnable() { public void run() {
+            if (tv.getParent() == null) return;
+            String cur = tv.getText() == null ? "" : tv.getText().toString();
+            if (cur.startsWith("❌") || cur.startsWith("✅")) return;
+            pct[0] = Math.min(95, pct[0] + (pct[0] < 60 ? 7 : pct[0] < 85 ? 3 : 1));
+            tv.setText(label + " " + pct[0] + "%");
+            setHeaderStatus(label + " " + pct[0] + "%", true);
+            h.postDelayed(this, 450);
+        }});
+    }
+
+    /**
+     * Short follow-up ("ekhon banao", "এখন করো", "ha koro") after any
+     * service discussion — image / PDF / SRT / TTS / browser / file edit —
+     * re-runs the most recent such request from history. Never asks repeat.
+     */
+
+    private boolean explicitImage(String m){
+        return containsAny(m,"ছবি","ইমেজ","chobi","chhobi","image","photo","picture","ফটো","পিকচার","drawing","painting","পেইন্টিং","ওয়ালপেপার","wallpaper","পোস্টার","poster","লোগো","logo","থাম্বনেইল","thumbnail","tasveer","तस्वीर","illustration","artwork","স্কেচ","sketch","আঁকো","draw");
+    }
+    private boolean explicitPdf(String m){ return containsAny(m,"pdf","পিডিএফ"); }
+    // Explicit type wins over history/follow-up: "ইমেজ বানাও" must never
+    // become PDF from an earlier PDF request, and vice versa. Negation
+    // ("PDF না, ছবি বানাও" / "ছবি না, PDF বানাও") picks the affirmed type.
+    private boolean tryExplicitGenerate(String msg){
+        if(msg==null) return false;
+        String m=msg.toLowerCase(Locale.US).trim();
+        boolean img=explicitImage(m), pdf=explicitPdf(m);
+        if(!img && !pdf) return false;
+        boolean make=containsAny(m,"বানাও","বানিয়ে","বানান","তৈরি","আঁকো","জেনারেট","generate","create","make","draw","দাও","চাই","দেখাও","banao","banaw","dao","chai","बनाओ","दिखाओ");
+        if(!make && m.split("\\s+").length>6) return false;
+        if(img && pdf){
+            boolean pdfNo=containsAny(m,"pdf না","পিডিএফ না","pdf নয়","pdf na","no pdf","not pdf");
+            boolean imgNo=containsAny(m,"ছবি না","ইমেজ না","image না","ছবি নয়","chobi na","no image","not image");
+            if(pdfNo && !imgNo) return tryGenerateImage(msg);
+            if(imgNo && !pdfNo) return tryGenerateOrEditFile(msg);
+            // Both named, no negation: type closest to the make-word wins,
+            // e.g. "পাখির ছবি দিয়ে PDF বানাও"=PDF, "PDF এর জন্য ছবি বানাও"=image.
+            int imgPos=Math.max(m.lastIndexOf("ছবি"),Math.max(m.lastIndexOf("ইমেজ"),m.lastIndexOf("image")));
+            int pdfPos=Math.max(m.lastIndexOf("pdf"),m.lastIndexOf("পিডিএফ"));
+            return imgPos>pdfPos ? tryGenerateImage(msg) : tryGenerateOrEditFile(msg);
+        }
+        return img ? tryGenerateImage(msg) : tryGenerateOrEditFile(msg);
+    }
+
+    private boolean tryFollowUpAction(String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(Locale.US).trim();
+        if (m.isEmpty() || m.split("\\s+").length > 5) return false;
+        boolean doWord = containsAny(m, "banao","banaw","বানাও","koro","করো",
+                "korো","karo","dao","দাও","chalao","চালাও","chalu","চালু",
+                "start","শুরু","make","create","generate","do it","ha ","হ্যাঁ",
+                "yes","ok","ঠিক আছে","ekhon","এখন","abhi","अभी","करो","बनाओ");
+        if (!doWord) return false;
+        // Specific request already: normal paths handle it.
+        if (containsAny(m,"ছবি","ইমেজ","chobi","image","photo","picture","pdf","srt","tts","পিডিএফ",
+                "youtube","github","গান","song","browser","ব্রাউজার")) return false;
+        try {
+            JSONArray h = history();
+            for (int i = h.length() - 2; i >= 0 && i >= h.length() - 14; i--) {
+                JSONObject turn = h.optJSONObject(i);
+                if (turn == null || !"user".equals(turn.optString("role")))
+                    continue;
+                JSONArray parts = turn.optJSONArray("parts");
+                if (parts == null) continue;
+                StringBuilder sb = new StringBuilder();
+                for (int j = 0; j < parts.length(); j++) {
+                    JSONObject p = parts.optJSONObject(j);
+                    if (p != null) sb.append(p.optString("text","")).append(' ');
+                }
+                String t = sb.toString().trim();
+                String low = t.toLowerCase(Locale.US);
+                if (t.isEmpty() || t.length() > 600) continue;
+                // Skip earlier bare follow-ups themselves.
+                if (t.split("\\s+").length <= 5 && !containsAny(low,
+                        "ছবি","chobi","image","pdf","srt","tts","youtube",
+                        "github","গান","file","ফাইল")) continue;
+                boolean img = containsAny(low,"ছবি","chobi","chhobi","image",
+                        "photo","picture","ফটো","ওয়ালপেপার","wallpaper",
+                        "পোস্টার","poster","লোগো","logo","thumbnail");
+                boolean file = containsAny(low,"pdf","পিডিএফ","srt","subtitle",
+                        "সাবটাইটেল","tts","voiceover","ভয়েসওভার","mp3","wav",
+                        "text file","টেক্সট ফাইল",".txt",".md",".csv",".json");
+                boolean edit = containsAny(low,"edit","fix","ঠিক করো","ঠিক করে",
+                        "রেখে","rekhe","বদলাও","পরিবর্তন","thik koro")
+                        && containsAny(low,"file","ফাইল","এটা","eta","আগের",
+                        "ager","ওই","srt","pdf","txt","অংশ");
+                boolean browse = findBrowserSite(low) != null
+                        || containsAny(low,"browser","ব্রাউজার","search","সার্চ",
+                        "login","লগইন","খোলো","kholo","গান","song","website");
+                if (edit && lastGeneratedText() != null) {
+                    String name = prefs.getString("last_gen_name","file.txt");
+                    String out = extOf(name);
+                    if ("wav".equals(out) || "mp3".equals(out)) out = "txt";
+                    editFileWithAi(t, lastGeneratedText(), name, out);
+                    return true;
+                }
+                if (img && tryGenerateImage(t)) return true;
+                if (file && tryGenerateOrEditFile(t)) return true;
+                if (browse && tryAutoBrowse(t)) return true;
+                if (img || file || browse || edit) return false;
+            }
+            // Image discussed only in model text (e.g. suggestion/refusal).
+            String subj = recentImageSubject();
+            if (subj != null) return tryGenerateImage("ছবি বানাও: " + subj);
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private boolean tryGenerateOrEditFile(final String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(Locale.US).trim();
+        if (m.isEmpty()) return false;
+        boolean edit = containsAny(m, "edit", "fix", "ঠিক করো", "ঠিক করে",
+                "পরিবর্তন", "বদলাও", "বদলে", "রেখে", "rekhe", "keep", "change",
+                "সংশোধন", "edit koro", "thik koro");
+        boolean make = containsAny(m, "বানাও", "বানিয়ে", "তৈরি", "generate",
+                "create", "make", "banaw", "banao", "convert", "রূপান্তর",
+                "দাও", "dao", "চাই", "koro", "করো", "korো", "ekhon", "এখন");
+        if (explicitImage(m) && !explicitPdf(m)) return false;
+        String type = null;
+        if (containsAny(m, "pdf", "পিডিএফ")) type = "pdf";
+        else if (containsAny(m, "srt", "subtitle", "সাবটাইটেল", "সাব টাইটেল")) type = "srt";
+        else if (containsAny(m, "tts", "text to speech", "voiceover", "voice over",
+                "ভয়েসওভার", "অডিও বানাও", "audio banaw", "mp3", "wav",
+                "কণ্ঠে পড়ো", "পড়ে শোনাও", "voice banaw")) type = "wav";
+        else if (containsAny(m, ".txt", "text file", "টেক্সট ফাইল")) type = "txt";
+        else if (containsAny(m, ".md", "markdown file")) type = "md";
+        else if (containsAny(m, ".csv", "csv file")) type = "csv";
+        else if (containsAny(m, ".json", "json file")) type = "json";
+
+        final boolean hasPending = pendingFileText != null
+                && !pendingFileText.trim().isEmpty();
+        if (edit && (hasPending || lastGeneratedText() != null)
+                && (hasPending || containsAny(m, "file", "ফাইল", "এটা", "eta",
+                        "srt", "pdf", "txt", "আগের", "ager", "ওই", "oi"))) {
+            final String original = hasPending ? pendingFileText : lastGeneratedText();
+            final String origName = hasPending ? pendingFileName
+                    : prefs.getString("last_gen_name", "file.txt");
+            String outType = type != null ? type : extOf(origName);
+            if ("wav".equals(outType) || "mp3".equals(outType)) outType = "txt";
+            clearPendingFile();
+            editFileWithAi(msg, original, origName, outType);
+            return true;
+        }
+        if (edit && containsAny(m, "file", "ফাইল") && !hasPending
+                && lastGeneratedText() == null) {
+            addBubble("📎 আগে file-টা attach করো (＋ বাটন), তারপর বলো কোন অংশটা রেখে বাকিটা ঠিক করব।", false);
+            return true;
+        }
+        if (type == null || !make) return false;
+        // Content: attached file text wins; else text after ':' / quotes.
+        final String attached = hasPending ? pendingFileText : null;
+        final String attachedName = pendingFileName;
+        clearPendingFile();
+        generateFile(msg, type, attached, attachedName);
+        return true;
+    }
+
+    private void clearPendingFile() {
+        pendingFileText = null; pendingFileName = ""; pendingFileMime = "";
+        if (attachLabel != null && pendingImage == null) attachLabel.setText("");
+    }
+
+    private String inlineContent(String msg) {
+        int colon = msg.indexOf(':');
+        if (colon >= 0 && msg.length() - colon > 25)
+            return msg.substring(colon + 1).trim();
+        int q1 = msg.indexOf('"'), q2 = msg.lastIndexOf('"');
+        if (q1 >= 0 && q2 > q1 + 20) return msg.substring(q1 + 1, q2).trim();
+        return null;
+    }
+
+    private void generateFile(final String msg, final String type,
+                              final String attached, final String attachedName) {
+        final String histKey = historyKey();
+        final TextView typing = addBubble("🛠️ " + type.toUpperCase(Locale.US)
+                + " বানাচ্ছি… 0%", false);
+        animatePercent(typing, "🛠️ " + type.toUpperCase(Locale.US) + " বানাচ্ছি…");
+        setHeaderStatus("🛠️ File বানাচ্ছে…", true);
+        new Thread(new Runnable() { public void run() {
+            try {
+                String content = attached != null ? attached : inlineContent(msg);
+                boolean direct = content != null && content.trim().length() > 25;
+                if (!direct) {
+                    String what = "pdf".equals(type)
+                        ? "Write the complete document content (title on first line, then headings and paragraphs, plain text, no markdown tables, no code fence)."
+                        : "srt".equals(type)
+                        ? "Write only the narration/subtitle lines, one short line per subtitle cue, no numbering, no timestamps, no explanation."
+                        : "wav".equals(type)
+                        ? "Write only the exact spoken script text, natural for voiceover, no headings, no explanation."
+                        : "Write only the complete file content, no explanation, no code fence.";
+                    content = new GeminiClient(prefs.getString("gemini_model", "auto"),
+                            prefs.getString("last_working_model", ""))
+                        .generateText("User request: " + msg + "\n" + what
+                            + " Use the user's language (Bengali if they wrote Bengali).",
+                            "You generate file content inside ChatM Social. Output only the content.");
+                }
+                final String finalContent = content.trim();
+                if ("wav".equals(type)) {
+                    runOnUiThread(new Runnable() { public void run() {
+                        if (chatList != null && typing.getParent() == chatList)
+                            chatList.removeView(typing);
+                        synthesizeTts(finalContent, histKey);
+                    }});
+                    return;
+                }
+                File f = writeGeneratedFile(type, finalContent, msg);
+                rememberGenerated(f, finalContent);
+                showGeneratedFile(f, type, histKey, typing,
+                        "✅ " + type.toUpperCase(Locale.US) + " তৈরি — raw file, Download করো");
+            } catch (final Exception e) {
+                runOnUiThread(new Runnable() { public void run() {
+                    typing.setText("❌ File বানানো গেল না: " + e.getMessage());
+                    setHeaderStatus("File হয়নি", false);
+                }});
+            }
+        }}).start();
+    }
+
+    private void editFileWithAi(final String msg, final String original,
+                                final String origName, final String outType) {
+        final String histKey = historyKey();
+        final TextView typing = addBubble("✏️ File edit করছি… 0%", false);
+        animatePercent(typing, "✏️ File edit করছি…");
+        setHeaderStatus("✏️ File edit হচ্ছে…", true);
+        new Thread(new Runnable() { public void run() {
+            try {
+                String capped = original.length() > 60000
+                        ? original.substring(0, 60000) : original;
+                String edited = new GeminiClient(prefs.getString("gemini_model", "auto"),
+                        prefs.getString("last_working_model", ""))
+                    .generateText("Edit this file (" + origName + ").\n"
+                        + "USER INSTRUCTION: " + msg + "\n"
+                        + "RULES: Keep the part the user said to keep EXACTLY "
+                        + "unchanged (word for word; for SRT keep its timing too). "
+                        + "Fix/improve only the rest as instructed. Preserve the "
+                        + "file format. Return ONLY the complete corrected file "
+                        + "content — no explanation, no code fence.\n\n"
+                        + "----- ORIGINAL FILE -----\n" + capped,
+                        "You are a precise file editor. Output only the full corrected file.");
+                edited = stripCodeFence(edited);
+                File f = writeGeneratedFile(outType, edited, msg);
+                rememberGenerated(f, edited);
+                showGeneratedFile(f, outType, histKey, typing,
+                        "✏️ Edit হয়েছে — রাখা অংশ হুবহু আছে, বাকিটা ঠিক করা। Raw file Download করো");
+            } catch (final Exception e) {
+                runOnUiThread(new Runnable() { public void run() {
+                    typing.setText("❌ Edit হয়নি: " + e.getMessage());
+                    setHeaderStatus("Edit হয়নি", false);
+                }});
+            }
+        }}).start();
+    }
+
+    private String stripCodeFence(String t) {
+        String s = t.trim();
+        if (s.startsWith("```")) {
+            int nl = s.indexOf('\n');
+            if (nl > 0) s = s.substring(nl + 1);
+            if (s.endsWith("```")) s = s.substring(0, s.length() - 3);
+        }
+        return s.trim();
+    }
+
+    private File writeGeneratedFile(String type, String content, String msg)
+            throws Exception {
+        String name = "ChatM-" + type + "-" + System.currentTimeMillis() + "." + type;
+        File f = new File(genDir(), name);
+        if ("pdf".equals(type)) {
+            writePdf(f, content);
+        } else if ("srt".equals(type)) {
+            String srt = content.contains("-->") ? content : makeSrt(content, msg);
+            FileOutputStream out = new FileOutputStream(f);
+            out.write(srt.getBytes("UTF-8")); out.close();
+        } else {
+            FileOutputStream out = new FileOutputStream(f);
+            out.write(content.getBytes("UTF-8")); out.close();
+        }
+        return f;
+    }
+
+    private String makeSrt(String script, String msg) {
+        java.util.List<String> cues = new ArrayList<String>();
+        for (String line : script.split("\n")) {
+            String t = line.trim();
+            if (t.isEmpty()) continue;
+            // Split long lines into sentence cues.
+            for (String part : t.split("(?<=[।.!?])\\s+")) {
+                String c = part.trim();
+                while (c.length() > 90) {
+                    int cut = c.lastIndexOf(' ', 90);
+                    if (cut < 30) cut = 90;
+                    cues.add(c.substring(0, cut).trim());
+                    c = c.substring(cut).trim();
+                }
+                if (!c.isEmpty()) cues.add(c);
+            }
+        }
+        if (cues.isEmpty()) cues.add(script.trim());
+        double totalSec = 0;
+        java.util.regex.Matcher mm = java.util.regex.Pattern
+                .compile("(\\d+)\\s*(second|sec|সেকেন্ড)").matcher(
+                        msg.toLowerCase(Locale.US));
+        if (mm.find()) totalSec = Integer.parseInt(mm.group(1));
+        mm = java.util.regex.Pattern.compile("(\\d+)\\s*(minute|min|মিনিট)")
+                .matcher(msg.toLowerCase(Locale.US));
+        if (mm.find()) totalSec = Integer.parseInt(mm.group(1)) * 60;
+        StringBuilder sb = new StringBuilder();
+        double t = 0;
+        for (int i = 0; i < cues.size(); i++) {
+            String cue = cues.get(i);
+            double dur = totalSec > 0 ? totalSec / cues.size()
+                    : Math.max(1.6, Math.min(6.0, cue.length() / 14.0));
+            sb.append(i + 1).append('\n')
+              .append(srtTime(t)).append(" --> ").append(srtTime(t + dur))
+              .append('\n').append(cue).append("\n\n");
+            t += dur;
+        }
+        return sb.toString();
+    }
+
+    private String srtTime(double sec) {
+        long ms = Math.round(sec * 1000);
+        return String.format(Locale.US, "%02d:%02d:%02d,%03d",
+                ms / 3600000, (ms / 60000) % 60, (ms / 1000) % 60, ms % 1000);
+    }
+
+    private void writePdf(File f, String content) throws Exception {
+        PdfDocument doc = new PdfDocument();
+        int pageW = 595, pageH = 842, margin = 48;
+        Paint titlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        titlePaint.setTextSize(19); titlePaint.setFakeBoldText(true);
+        titlePaint.setColor(Color.BLACK);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setTextSize(13); paint.setColor(Color.BLACK);
+        String[] paras = content.split("\n");
+        PdfDocument.Page page = null;
+        Canvas canvas = null;
+        float y = 0; int pageNo = 0;
+        for (int pi = 0; pi < paras.length; pi++) {
+            String para = paras[pi].trim();
+            Paint use = (pi == 0 && para.length() < 90) ? titlePaint : paint;
+            float lineH = use.getTextSize() * 1.55f;
+            java.util.List<String> lines = new ArrayList<String>();
+            if (para.isEmpty()) lines.add("");
+            else {
+                String rest = para;
+                while (!rest.isEmpty()) {
+                    int n = use.breakText(rest, true, pageW - margin * 2, null);
+                    if (n <= 0) n = 1;
+                    int cut = n;
+                    if (n < rest.length()) {
+                        int sp = rest.lastIndexOf(' ', n);
+                        if (sp > n / 2) cut = sp;
+                    }
+                    lines.add(rest.substring(0, cut).trim());
+                    rest = rest.substring(cut).trim();
+                }
+            }
+            for (String line : lines) {
+                if (page == null || y + lineH > pageH - margin) {
+                    if (page != null) {
+                        paint.setTextSize(10);
+                        canvas.drawText(String.valueOf(pageNo),
+                                pageW / 2f, pageH - 28, paint);
+                        paint.setTextSize(13);
+                        doc.finishPage(page);
+                    }
+                    pageNo++;
+                    page = doc.startPage(new PdfDocument.PageInfo.Builder(
+                            pageW, pageH, pageNo).create());
+                    canvas = page.getCanvas();
+                    canvas.drawColor(Color.WHITE);
+                    y = margin + lineH;
+                }
+                if (!line.isEmpty()) canvas.drawText(line, margin, y, use);
+                y += lineH;
+            }
+            y += lineH * 0.35f;
+        }
+        if (page != null) {
+            paint.setTextSize(10);
+            canvas.drawText(String.valueOf(pageNo), pageW / 2f, pageH - 28, paint);
+            doc.finishPage(page);
+        }
+        FileOutputStream out = new FileOutputStream(f);
+        doc.writeTo(out); out.close(); doc.close();
+    }
+
+    // Android TTS -> raw .wav file (synthesizeToFile), downloadable.
+    private void synthesizeTts(final String text, final String histKey) {
+        final TextView typing = addBubble("🔊 Voice বানাচ্ছি (TTS)… 0%", false);
+        animatePercent(typing, "🔊 Voice বানাচ্ছি (TTS)…");
+        setHeaderStatus("🔊 TTS হচ্ছে…", true);
+        if (tts == null) {
+            queuedTtsText = text; queuedTtsHistKey = histKey;
+            tts = new TextToSpeech(this, new TextToSpeech.OnInitListener() {
+                public void onInit(int status) {
+                    ttsReady = status == TextToSpeech.SUCCESS;
+                    if (ttsReady && queuedTtsText != null) {
+                        String t = queuedTtsText, h = queuedTtsHistKey;
+                        queuedTtsText = null;
+                        runTts(t, h, typing);
+                    } else if (!ttsReady) {
+                        typing.setText("❌ এই ফোনে TTS engine নেই — voice file বানানো গেল না। Script-টা TXT হিসেবে বানিয়ে দিতে বলো।");
+                        setHeaderStatus("TTS নেই", false);
+                    }
+                }
+            });
+        } else if (ttsReady) {
+            runTts(text, histKey, typing);
+        } else {
+            typing.setText("❌ TTS ready নয়, আবার চেষ্টা করো।");
+        }
+    }
+
+    private void runTts(final String text, final String histKey,
+                        final TextView typing) {
+        Locale loc = text.matches("(?s).*[\\u0980-\\u09FF].*")
+                ? new Locale("bn", "BD")
+                : text.matches("(?s).*[\\u0900-\\u097F].*")
+                ? new Locale("hi", "IN") : Locale.US;
+        int avail = tts.setLanguage(loc);
+        if (avail == TextToSpeech.LANG_MISSING_DATA
+                || avail == TextToSpeech.LANG_NOT_SUPPORTED) {
+            int alt = tts.setLanguage(new Locale("bn", "IN"));
+            if (alt == TextToSpeech.LANG_MISSING_DATA
+                    || alt == TextToSpeech.LANG_NOT_SUPPORTED) {
+                typing.setText("❌ এই ফোনে " + loc.getDisplayLanguage()
+                        + " voice নেই — Settings > Text-to-speech থেকে voice download করো, তারপর আবার বলো।");
+                setHeaderStatus("Voice নেই", false);
+                return;
+            }
+        }
+        final File f = new File(genDir(),
+                "ChatM-tts-" + System.currentTimeMillis() + ".wav");
+        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            public void onStart(String id) {}
+            public void onDone(String id) {
+                rememberGenerated(f, text);
+                showGeneratedFile(f, "wav", histKey, typing,
+                        "🔊 Voice তৈরি — raw WAV file, Download করো");
+            }
+            public void onError(String id) {
+                runOnUiThread(new Runnable() { public void run() {
+                    typing.setText("❌ Voice file বানানো গেল না।");
+                    setHeaderStatus("TTS হয়নি", false);
+                }});
+            }
+        });
+        int r = tts.synthesizeToFile(text, null, f, "chatm-tts");
+        if (r != TextToSpeech.SUCCESS) {
+            typing.setText("❌ Voice file বানানো গেল না।");
+            setHeaderStatus("TTS হয়নি", false);
+        }
+    }
+
+    private void showGeneratedFile(final File f, final String type,
+                                   final String histKey, final TextView typing,
+                                   final String caption) {
+        runOnUiThread(new Runnable() { public void run() {
+            if (chatList != null && typing != null
+                    && typing.getParent() == chatList) chatList.removeView(typing);
+            if (histKey.equals(historyKey())) addFileBubble(f, caption);
+            setHeaderStatus("✅ File তৈরি", false);
+            appendModelHistory(histKey, "[[chatm-file:" + f.getName() + "|"
+                    + mimeForExt(type) + "]] " + caption);
+        }});
+    }
+
+    private String fileIcon(String ext) {
+        if ("pdf".equals(ext)) return "📕";
+        if ("srt".equals(ext)) return "🎬";
+        if ("wav".equals(ext) || "mp3".equals(ext)) return "🔊";
+        if ("jpg".equals(ext) || "png".equals(ext)) return "🖼️";
+        return "📄";
+    }
+
+    private void addFileBubble(final File f, final String caption) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColors(new int[]{0xFF2E2160, 0xFF262052});
+        bg.setOrientation(GradientDrawable.Orientation.TL_BR);
+        bg.setCornerRadius(dp(18));
+        bg.setStroke(dp(1), 0xFF6D5BD0);
+        box.setBackground(bg);
+        String ext = extOf(f.getName());
+        long kb = Math.max(1, f.length() / 1024);
+        box.addView(text(fileIcon(ext) + "  " + f.getName(), 15, LIGHT_TEXT, true));
+        box.addView(text(caption + "\n" + ext.toUpperCase(Locale.US)
+                + " · " + kb + " KB · raw file", 13, 0xFFB8B2D9, false));
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button dl = compactButton(primaryButton("⬇️ Download"));
+        dl.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { downloadRawFile(f); }});
+        Button open = compactButton(lightButton("▶ Open", LIGHT_TEXT));
+        open.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { openRawFile(f, false); }});
+        Button sh = compactButton(lightButton("↗ Share", LIGHT_TEXT));
+        sh.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { openRawFile(f, true); }});
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        bp.setMargins(dp(3), dp(8), dp(3), 0);
+        row.addView(dl, bp); row.addView(open, bp); row.addView(sh, bp);
+        box.addView(row);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                (int) (getResources().getDisplayMetrics().widthPixels * 0.86),
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.START;
+        lp.setMargins(dp(4), dp(4), dp(4), dp(4));
+        box.setLayoutParams(lp);
+        if (chatList != null) chatList.addView(box);
+        scrollChatToBottom();
+    }
+
+    /** Raw bytes -> Downloads/ChatM (no recompression/conversion). */
+    private void downloadRawFile(final File f) {
+        new Thread(new Runnable() { public void run() {
+            boolean ok = false;
+            try {
+                byte[] bytes = new byte[(int) f.length()];
+                FileInputStream in = new FileInputStream(f);
+                int off = 0, n;
+                while ((n = in.read(bytes, off, bytes.length - off)) > 0) off += n;
+                in.close();
+                String mime = mimeForExt(extOf(f.getName()));
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Downloads.DISPLAY_NAME, f.getName());
+                    cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+                    cv.put(MediaStore.Downloads.RELATIVE_PATH, "Download/ChatM");
+                    cv.put(MediaStore.Downloads.IS_PENDING, 1);
+                    Uri uri = getContentResolver().insert(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (uri != null) {
+                        OutputStream out = getContentResolver().openOutputStream(uri);
+                        out.write(bytes); out.close();
+                        cv.clear(); cv.put(MediaStore.Downloads.IS_PENDING, 0);
+                        getContentResolver().update(uri, cv, null, null);
+                        ok = true;
+                    }
+                } else {
+                    File dir = new File(Environment.getExternalStoragePublicDirectory(
+                            Environment.DIRECTORY_DOWNLOADS), "ChatM");
+                    if (!dir.exists()) dir.mkdirs();
+                    FileOutputStream out = new FileOutputStream(new File(dir, f.getName()));
+                    out.write(bytes); out.close();
+                    ok = true;
+                }
+            } catch (Exception ignored) {}
+            final boolean done = ok;
+            runOnUiThread(new Runnable() { public void run() {
+                Toast.makeText(MainActivity.this, done
+                        ? "✅ Download হয়েছে (Downloads/ChatM/" + f.getName() + ")"
+                        : "❌ Download হয়নি, আবার চেষ্টা করো",
+                        Toast.LENGTH_LONG).show();
+            }});
+        }}).start();
+    }
+
+    private void openRawFile(File f, boolean share) {
+        try {
+            Uri uri = androidx.core.content.FileProvider.getUriForFile(
+                    this, "com.rifat.chatmsocial.fileprovider", f);
+            Intent intent = new Intent(share ? Intent.ACTION_SEND
+                    : Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, mimeForExt(extOf(f.getName())));
+            if (share) intent.putExtra(Intent.EXTRA_STREAM, uri);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(intent,
+                    share ? "File share করো" : "File খোলো"));
+        } catch (Exception e) {
+            Toast.makeText(this, "❌ এই file খোলার app পাওয়া গেল না — Download করে নাও",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void pickChatFile() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "text/*", "application/pdf", "application/json",
+                "application/x-subrip", "image/*", "audio/*"});
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent, REQ_CHAT_FILE);
+    }
+
+    private void showAttachMenu() {
+        final String[] items = {"🖼️  ছবি attach", "📎  File attach (PDF/SRT/TXT…)",
+                "📕  PDF বানাও", "🎬  SRT বানাও", "🔊  Voice/TTS বানাও",
+                "🎨  ছবি বানাও"};
+        new AlertDialog.Builder(this).setTitle("＋ Attach / Generate")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        if (w == 0) pickImage(REQ_CHAT_IMAGE);
+                        else if (w == 1) pickChatFile();
+                        else {
+                            String[] pre = {"", "", "PDF বানাও: ", "SRT বানাও: ",
+                                    "TTS বানাও: ", "ছবি বানাও "};
+                            if (chatInput != null) {
+                                chatInput.setText(pre[w]);
+                                chatInput.setSelection(pre[w].length());
+                                chatInput.requestFocus();
+                            }
+                        }
+                    }
+                }).show();
+    }
+
+    /** Crude text extraction from simple PDFs (Flate streams + Tj/TJ). */
+    private String extractPdfText(byte[] bytes) {
+        try {
+            String raw = new String(bytes, "ISO-8859-1");
+            StringBuilder out = new StringBuilder();
+            int idx = 0;
+            while (true) {
+                int st = raw.indexOf("stream", idx);
+                if (st < 0) break;
+                int dataStart = st + 6;
+                if (dataStart < raw.length() && raw.charAt(dataStart) == '\r') dataStart++;
+                if (dataStart < raw.length() && raw.charAt(dataStart) == '\n') dataStart++;
+                int en = raw.indexOf("endstream", dataStart);
+                if (en < 0) break;
+                byte[] chunk = new byte[en - dataStart];
+                System.arraycopy(bytes, dataStart, chunk, 0, chunk.length);
+                String content = null;
+                try {
+                    java.util.zip.Inflater inf = new java.util.zip.Inflater();
+                    inf.setInput(chunk);
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192]; int n;
+                    while ((n = inf.inflate(buf)) > 0) bos.write(buf, 0, n);
+                    inf.end();
+                    content = new String(bos.toByteArray(), "ISO-8859-1");
+                } catch (Exception e) {
+                    content = new String(chunk, "ISO-8859-1");
+                }
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("\\((?:\\\\.|[^\\\\()])*\\)\\s*Tj")
+                        .matcher(content);
+                while (m.find()) {
+                    String t = m.group();
+                    out.append(t.substring(1, t.lastIndexOf(')'))
+                            .replace("\\(", "(").replace("\\)", ")")
+                            .replace("\\\\", "\\")).append(' ');
+                }
+                idx = en + 9;
+            }
+            return out.toString().trim();
+        } catch (Exception e) { return ""; }
+    }
+
+    /** Subject from recent image discussion, for "ekhon banao" follow-ups. */
+    private String recentImageSubject() {
+        try {
+            JSONArray h = history();
+            // Last entry is the current message; scan earlier turns.
+            for (int i = h.length() - 2; i >= 0 && i >= h.length() - 12; i--) {
+                JSONObject turn = h.optJSONObject(i);
+                if (turn == null) continue;
+                JSONArray parts = turn.optJSONArray("parts");
+                if (parts == null) continue;
+                StringBuilder sb = new StringBuilder();
+                for (int j = 0; j < parts.length(); j++) {
+                    JSONObject p = parts.optJSONObject(j);
+                    if (p != null) sb.append(p.optString("text", "")).append(' ');
+                }
+                String t = sb.toString().trim();
+                String low = t.toLowerCase(Locale.US);
+                if (low.isEmpty()) continue;
+                boolean img = containsAny(low, "ছবি","chobi","image","photo",
+                        "picture","ফটো","পেইন্টিং","drawing","ওয়ালপেপার","wallpaper");
+                if (!img) {
+                    // A nearer non-image generation topic wins: not image.
+                    if (containsAny(low,"pdf","srt","tts","পিডিএফ")) return null;
+                    continue;
+                }
+                java.util.regex.Matcher cm = java.util.regex.Pattern
+                        .compile("(?:ছবি বানাও|chobi banao|image)[:：]\\s*([^\\n।.!?]+)")
+                        .matcher(low);
+                if (cm.find()) {
+                    String s = cleanImagePrompt(cm.group(1));
+                    if (!s.isEmpty()) return s;
+                }
+                String cleaned = cleanImagePrompt(t);
+                // Refusal/discussion text is long; pull known subject out.
+                String[][] subj = {{"পাখি","পাখি"},{"bird","bird"},
+                    {"বিড়াল","বিড়াল"},{"cat","cat"},{"কুকুর","কুকুর"},
+                    {"ফুল","ফুল"},{"প্রজাপতি","প্রজাপতি"},{"রকেট","রকেট"},
+                    {"নদী","নদী"},{"পাহাড়","পাহাড়"},{"গ্রাম","গ্রাম"}};
+                if (cleaned.length() > 60) {
+                    for (String[] s : subj) if (low.contains(s[0])) return s[1];
+                    continue;
+                }
+                if (!cleaned.isEmpty()) return cleaned;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
 
     /** "ছবি বানাও ..." -> server FLUX image, chat-এই দেখায়। */
     private boolean tryGenerateImage(final String msg) {
         if (msg == null) return false;
         String m = msg.toLowerCase(Locale.US).trim();
         if (m.isEmpty() || m.length() > 500) return false;
-        String[] manage = {"post","publish","upload","পোস্ট","আপলোড","thumbnail","থাম্বনেইল"};
-        for (String w : manage) if (m.contains(w)) return false;
-        boolean imageWord = containsAny(m, "ছবি","image","photo","picture","ফটো","পিকচার","drawing","painting");
-        boolean makeWord = containsAny(m, "বানাও","বানিয়ে","তৈরি","আঁকো","এঁকে","draw","generate","create","make","দাও","চাই");
-        if (!imageWord || !makeWord) return false;
-        String prompt = cleanImagePrompt(msg);
-        if (prompt.isEmpty()) prompt = msg;
+        if (containsAny(m,"কিভাবে","কীভাবে","how to","how do","কেন ","why ","कैसे","क्यों")) return false;
+        // Posting an existing image is not generation.
+        if (containsAny(m,"post koro","post karo","publish","পোস্ট করো","পোস্ট করে","upload koro","আপলোড করো")
+                && !containsAny(m,"বানাও","বানিয়ে","তৈরি","generate","create","আঁকো")) return false;
+        boolean imageWord = containsAny(m, "ছবি","ইমেজ","chobi","chhobi","image","photo","picture","ফটো","পিকচার","drawing","painting","পেইন্টিং","আঁকা","ওয়ালপেপার","wallpaper","পোস্টার","poster","লোগো","logo","থাম্বনেইল","thumbnail","tasveer","तस्वीर","ফটোগ্রাফ","illustration","artwork","স্কেচ","sketch");
+        boolean makeWord = containsAny(m, "বানাও","বানিয়ে","বানান","বানাতে","তৈরি","তৈরী","আঁকো","আঁকতে","এঁকে","জেনারেট","generate","create","make","draw","paint","দাও","চাই","দেখাও","লাগবে","দরকার","করে দাও","banao","banaw","baniye","banate","dao","chai","dekhao","lagbe","बनाओ","बनाकर","दिखाओ","चाहिए","तैयार");
+        boolean drawOnly = containsAny(m,"আঁকো","আঁকতে","এঁকে দাও","draw ","draw a","draw an","paint ");
+        boolean bareImage = imageWord && m.split("\\s+").length <= 6
+                && !containsAny(m,"দেখেছ","দেখছ","কি ","কী ","?","ভালো","খারাপ");
+        // Follow-up like "ekhon banao" / "এখন বানাও" after an image
+        // discussion: generate the discussed subject, never ask to repeat.
+        String followSubject = null;
+        if (!imageWord && makeWord && m.split("\\s+").length <= 5
+                && !containsAny(m,"pdf","srt","tts","পিডিএফ","ভিডিও","video","গান","song")) {
+            followSubject = recentImageSubject();
+        }
+        if (!((imageWord && makeWord) || drawOnly || bareImage
+                || followSubject != null)) return false;
+        String prompt = followSubject != null ? followSubject
+                : cleanImagePrompt(msg);
+        if (prompt.isEmpty() || prompt.equals(":") ) prompt = "beautiful picture";
         final String finalPrompt = prompt;
-        final TextView typing = addBubble("🎨 ছবি বানাচ্ছি…", false);
+        final TextView typing = addBubble("🎨 ছবি বানাচ্ছি… 0%", false);
+        animatePercent(typing, "🎨 ছবি বানাচ্ছি…");
         setHeaderStatus("🎨 Cloudflare ছবি বানাচ্ছে…", true);
         final String histKey = historyKey();
         new Thread(new Runnable() {
             public void run() {
                 try {
-                    byte[] bytes = GeminiClient.generateImage(finalPrompt);
+                    String fluxPrompt;
+                    try {
+                        fluxPrompt = new GeminiClient(prefs.getString("gemini_model","auto"),
+                                prefs.getString("last_working_model",""))
+                            .generateText("Convert this image request subject into ONE detailed English image-generation prompt. Preserve the EXACT subject, count, colors, place and action the user asked for; do not change or replace the subject. Add only photographic detail (lighting, background, sharpness). Output only the prompt, no explanation. Subject: " + finalPrompt,
+                                "You write precise English prompts for an image model.");
+                        fluxPrompt = stripCodeFence(fluxPrompt);
+                        if (fluxPrompt.length() < 8 || fluxPrompt.length() > 900)
+                            fluxPrompt = enhanceImagePrompt(finalPrompt);
+                    } catch (Exception te) { fluxPrompt = enhanceImagePrompt(finalPrompt); }
+                    final byte[] bytes = GeminiClient.generateImage(fluxPrompt);
+                    final String savedName = saveGeneratedImage(bytes);
                     final Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
                     if (bmp == null) throw new Exception("ছবি পড়া গেল না");
                     runOnUiThread(new Runnable() {
@@ -4648,14 +5561,15 @@ public class MainActivity extends Activity {
                             if (chatList != null && typing.getParent() == chatList) {
                                 chatList.removeView(typing);
                             }
-                            addImageBubble(bmp, "🎨 " + finalPrompt);
+                            addImageBubble(bmp, "🎨 " + finalPrompt,
+                                    new File(new File(getFilesDir(), "gen-images"), savedName));
                             setHeaderStatus("☁️ Cloudflare ছবি তৈরি", false);
                             try {
                                 JSONObject modelTurn = new JSONObject();
                                 modelTurn.put("role", "model");
                                 JSONArray parts = new JSONArray();
                                 parts.put(new JSONObject().put("text",
-                                        "🎨 ছবি বানানো হয়েছে: " + finalPrompt));
+                                        "[[chatm-img:" + savedName + "]] 🎨 " + finalPrompt));
                                 modelTurn.put("parts", parts);
                                 historyFor(histKey).put(modelTurn);
                                 saveConversations();
@@ -4676,11 +5590,11 @@ public class MainActivity extends Activity {
     }
 
     private String cleanImagePrompt(String msg) {
-        String q = " " + msg + " ";
+        String q = " " + msg.replace(':', ' ').replace('：', ' ') + " ";
         String[] strip = {"ছবি","image","photo","picture","ফটো","পিকচার","বানাও",
             "বানিয়ে দাও","বানিয়ে","তৈরি করো","তৈরি","আঁকো","এঁকে দাও","draw",
-            "generate","create","make","একটা","একটি","আমাকে","আমার জন্য","please",
-            "করে দাও","করো","দাও","চাই","of","a","an","the"};
+            "generate","create","make","chobi","chhobi","banao","banaw","জেনারেট","দেখাও","লাগবে","একটা","একটি","আমাকে","আমার জন্য","please",
+            "করে দাও","করো","দাও","চাই","of","a","an","the","ইমেজ","pdf","পিডিএফ","এর","র","টা","টি","খানা","খানি","একখানা","সুন্দর করে","ভালো করে"};
         for (String w : strip) {
             q = q.replaceAll("(?i)(^|\\s)" + java.util.regex.Pattern.quote(w)
                     + "(?=\\s|$|[।,.!?])", " ");
@@ -4688,7 +5602,153 @@ public class MainActivity extends Activity {
         return q.replaceAll("[।,.!?]+", " ").replaceAll("\\s+", " ").trim();
     }
 
+    private String enhanceImagePrompt(String prompt) {
+        String q = prompt;
+        String[][] map = {{"পাখির","bird"},{"পাখি","bird"},{"বিড়াল","cat"},{"কুকুর","dog"},{"ফুল","flower"},
+            {"গাছ","tree"},{"নদী","river"},{"পাহাড়","mountain"},{"সমুদ্র","sea"},{"আকাশ","sky"},
+            {"চাঁদ","moon"},{"সূর্য","sun"},{"মহাকাশ","space"},{"রকেট","rocket"},{"গ্রাম","village"},
+            {"শহর","city"},{"বৃষ্টি","rain"},{"প্রজাপতি","butterfly"},{"মাছ","fish"},{"ঘোড়া","horse"},
+            {"হাতি","elephant"},{"বাঘ","tiger"},{"সিংহ","lion"},{"মানুষ","person"},{"মেয়ে","girl"},
+            {"ছেলে","boy"},{"বাচ্চা","child"},{"ঘর","house"},{"বাড়ি","house"},{"গাড়ি","car"},{"লাল","red"},{"নীল","blue"},{"সবুজ","green"},
+            {"হলুদ","yellow"},{"সাদা","white"},{"কালো","black"},{"গোলাপি","pink"},{"কমলা","orange"},
+            {"বেগুনি","purple"},{"সোনালি","golden"},{"রঙিন","colorful"},{"সুন্দর","beautiful"},{"ছোট","small"},
+            {"বড়","big"},{"বনের","forest"},{"বন","forest"},{"জঙ্গল","jungle"},{"মাঠ","field"},{"ক্ষেত","field"},
+            {"পুকুর","pond"},{"নদীর","river"},{"পাহাড়ের","mountain"},{"আকাশে","in the sky"},{"উড়ছে","flying"},
+            {"উড়ন্ত","flying"},{"বসে","sitting"},{"দাঁড়িয়ে","standing"},{"দৌড়াচ্ছে","running"},{"খেলছে","playing"},
+            {"হাসছে","smiling"},{"গোলাপ","rose"},{"সূর্যমুখী","sunflower"},{"পদ্ম","lotus"},{"আম","mango"},
+            {"কলা","banana"},{"আপেল","apple"},{"ময়ূর","peacock"},{"পেঁচা","owl"},{"ঈগল","eagle"},
+            {"হরিণ","deer"},{"খরগোশ","rabbit"},{"প্রজাপতির","butterfly"},{"বিড়ালের","cat"},{"কুকুরের","dog"},
+            {"মানুষের","person"},{"মেয়ের","girl"},{"ছেলের","boy"},{"গ্রামের","village"},{"শহরের","city"},
+            {"সমুদ্রের","sea"},{"সৈকত","beach"},{"ঝরনা","waterfall"},{"বরফ","snow"},{"মেঘ","clouds"},
+            {"তারা","stars"},{"জোছনা","moonlight"},{"সূর্যাস্ত","sunset"},{"সূর্যোদয়","sunrise"}};
+        for (String[] e : map) q = q.replace(e[0], e[1]);
+        return q + ", detailed, beautiful, high quality, sharp focus";
+    }
+
+    private String saveGeneratedImage(byte[] bytes) {
+        try {
+            File dir = new File(getFilesDir(), "gen-images");
+            if (!dir.exists()) dir.mkdirs();
+            String name = "chatm-" + System.currentTimeMillis() + ".jpg";
+            FileOutputStream out = new FileOutputStream(new File(dir, name));
+            out.write(bytes); out.close();
+            return name;
+        } catch (Exception e) { return ""; }
+    }
+
+    private byte[] bitmapBytes(Bitmap bmp) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        bmp.compress(Bitmap.CompressFormat.JPEG, 95, out);
+        return out.toByteArray();
+    }
+
+    private void downloadImage(final Bitmap bmp) {
+        new Thread(new Runnable() { public void run() {
+            String name = "ChatM-" + System.currentTimeMillis() + ".jpg";
+            boolean ok = false;
+            try {
+                byte[] bytes = bitmapBytes(bmp);
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                    cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                    cv.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/ChatM");
+                    cv.put(MediaStore.Images.Media.IS_PENDING, 1);
+                    Uri uri = getContentResolver().insert(
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                    if (uri != null) {
+                        OutputStream out = getContentResolver().openOutputStream(uri);
+                        out.write(bytes); out.close();
+                        cv.clear(); cv.put(MediaStore.Images.Media.IS_PENDING, 0);
+                        getContentResolver().update(uri, cv, null, null);
+                        ok = true;
+                    }
+                } else {
+                    File dir = new File(android.os.Environment.getExternalStoragePublicDirectory(
+                            android.os.Environment.DIRECTORY_PICTURES), "ChatM");
+                    if (!dir.exists()) dir.mkdirs();
+                    File f = new File(dir, name);
+                    FileOutputStream out = new FileOutputStream(f);
+                    out.write(bytes); out.close();
+                    Intent scan = new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE);
+                    scan.setData(Uri.fromFile(f)); sendBroadcast(scan);
+                    ok = true;
+                }
+            } catch (Exception ignored) {}
+            final boolean done = ok;
+            runOnUiThread(new Runnable() { public void run() {
+                Toast.makeText(MainActivity.this, done
+                        ? "✅ Gallery-তে save হয়েছে (Pictures/ChatM)"
+                        : "❌ Save হয়নি, আবার চেষ্টা করো", Toast.LENGTH_LONG).show();
+            }});
+        }}).start();
+    }
+
+    private void shareImage(Bitmap bmp) {
+        try {
+            File dir = new File(getCacheDir(), "shared");
+            if (!dir.exists()) dir.mkdirs();
+            File f = new File(dir, "chatm-" + System.currentTimeMillis() + ".jpg");
+            FileOutputStream out = new FileOutputStream(f);
+            out.write(bitmapBytes(bmp)); out.close();
+            Uri uri = androidx.core.content.FileProvider.getUriForFile(
+                    this, "com.rifat.chatmsocial.fileprovider", f);
+            Intent intent = new Intent(Intent.ACTION_SEND);
+            intent.setType("image/jpeg");
+            intent.putExtra(Intent.EXTRA_STREAM, uri);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(intent, "ছবি share করো"));
+        } catch (Exception e) {
+            Toast.makeText(this, "❌ Share হয়নি", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showImageOptions(final Bitmap bmp) {
+        new AlertDialog.Builder(this)
+                .setTitle("ছবি")
+                .setItems(new CharSequence[]{"⬇️ Download (Gallery-তে save)", "↗ Share"},
+                        new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int which) {
+                                if (which == 0) downloadImage(bmp); else shareImage(bmp);
+                            }
+                        }).show();
+    }
+
+    private void showImageFullscreen(final Bitmap bmp, String caption) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(0xFF120A2E);
+        box.setPadding(dp(10), dp(10), dp(10), dp(10));
+        ImageView iv = new ImageView(this);
+        iv.setImageBitmap(bmp);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setAdjustViewBounds(true);
+        box.addView(iv);
+        TextView cap = text(caption, 13, HINT_TEXT, false);
+        cap.setPadding(dp(4), dp(8), dp(4), dp(8));
+        box.addView(cap);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button dl = compactButton(primaryButton("⬇️ Download"));
+        dl.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { downloadImage(bmp); }});
+        Button sh = compactButton(lightButton("↗ Share", LIGHT_TEXT));
+        sh.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { shareImage(bmp); }});
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        bp.setMargins(dp(3), 0, dp(3), 0);
+        row.addView(dl, bp); row.addView(sh, bp);
+        box.addView(row);
+        ScrollView sv = new ScrollView(this); sv.addView(box);
+        new AlertDialog.Builder(this).setView(sv).show();
+    }
+
     private void addImageBubble(Bitmap bmp, String caption) {
+        addImageBubble(bmp, caption, null);
+    }
+    private void addImageBubble(final Bitmap bmp, final String caption,
+                                final File rawFile) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(8), dp(8), dp(8), dp(8));
@@ -4703,116 +5763,374 @@ public class MainActivity extends Activity {
         iv.setAdjustViewBounds(true);
         iv.setLayoutParams(new LinearLayout.LayoutParams(maxW - dp(16),
                 ViewGroup.LayoutParams.WRAP_CONTENT));
+        iv.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showImageFullscreen(bmp, caption); }});
+        iv.setOnLongClickListener(new View.OnLongClickListener() {
+            public boolean onLongClick(View v) { showImageOptions(bmp); return true; }});
         box.addView(iv);
         TextView cap = text(caption, 13, HINT_TEXT, false);
         cap.setPadding(dp(4), dp(6), dp(4), dp(2));
         box.addView(cap);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button dl = compactButton(primaryButton("⬇️ Download"));
+        dl.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (rawFile != null && rawFile.exists()) downloadRawFile(rawFile);
+                else downloadImage(bmp);
+            }});
+        Button sh = compactButton(lightButton("↗ Share", LIGHT_TEXT));
+        sh.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (rawFile != null && rawFile.exists()) openRawFile(rawFile, true);
+                else shareImage(bmp);
+            }});
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        bp.setMargins(dp(3), dp(4), dp(3), 0);
+        row.addView(dl, bp); row.addView(sh, bp);
+        box.addView(row);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.gravity = Gravity.START;
         lp.setMargins(dp(4), dp(4), dp(4), dp(4));
         box.setLayoutParams(lp);
-        chatList.addView(box);
+        if (chatList != null) chatList.addView(box);
         scrollChatToBottom();
     }
 
-    /** Deterministic auto-browse: search/play/open requests open the
-     *  browser themselves immediately (model tool-choice was unreliable:
-     *  it answered with text/links and never opened the panel). Returns
-     *  true if handled here, skipping the Gemini round-trip. */
-    private boolean tryAutoBrowse(String msg) {
-        if (msg == null) return false;
-        String m = msg.toLowerCase(Locale.US).trim();
-        if (m.isEmpty() || m.length() > 200) return false;
-        String[] manage = {"post","publish","analytics","channel","upload",
-            "subscribe","schedule","comment","পোস্ট","আপলোড","চ্যানেল","অ্যানালিটিক্স"};
-        for (String w : manage) if (m.contains(w)) return false;
-        boolean yt = m.contains("youtube") || m.contains("ইউটিউব")
-                || m.contains("youtu.be");
-        boolean play = containsAny(m, "play","চালাও","চালা","শোনাও","শুনতে",
-                "শুনব","শুনি","listen","watch","দেখতে","দেখাও","গান","song",
-                "music","ভিডিও","video");
-        boolean search = containsAny(m, "search","খোঁজ","খুঁজ","সার্চ","find","দেখো");
-        boolean open = containsAny(m, "open","খোলো","খুলো","খুলে","browser",
-                "ব্রাউজার","website","ওয়েবসাইট","ঢোকো","যাও");
-        boolean songOnly = containsAny(m, "গান","song","music")
-                && containsAny(m, "শুন","চালা","play","listen","দাও","লাগাও");
-        String url = extractUrl(msg);
-        String reply = null;
-        if (yt && (play || search || open)) {
-            String q = cleanBrowseQuery(msg);
-            boolean doPlay = play && !q.isEmpty();
-            browser().openYouTube(q, doPlay);
-            reply = doPlay ? "▶ YouTube খুলে \"" + q + "\" চালাচ্ছি…"
-                    : (q.isEmpty() ? "▶ YouTube খুলছি…"
-                    : "▶ YouTube-এ \"" + q + "\" search করছি…");
-        } else if (songOnly) {
-            String q = cleanBrowseQuery(msg);
-            if (q.isEmpty()) return false;
-            browser().openYouTube(q, true);
-            reply = "▶ YouTube খুলে \"" + q + "\" চালাচ্ছি…";
-        } else if (url != null && (open || search || play)) {
-            browser().openAutoUrl(url);
-            reply = "🌐 Browser খুলছি: " + url;
-        } else if (open && containsAny(m, "browser","ব্রাউজার","website","ওয়েবসাইট")) {
-            String q = cleanBrowseQuery(msg);
-            if (!q.isEmpty() && q.contains(".")) {
-                browser().openAutoUrl(q);
-                reply = "🌐 Browser খুলছি: " + q;
-            } else if (search && !q.isEmpty()) {
-                try {
-                    browser().openAutoUrl("https://www.google.com/search?q="
-                            + java.net.URLEncoder.encode(q, "UTF-8"));
-                    reply = "🌐 Browser-এ \"" + q + "\" search করছি…";
-                } catch (Exception e) { return false; }
-            } else {
-                browser().showPanel();
-                reply = "🌐 Browser খুলেছি।";
+    /** Instant deterministic browser action (v4.7): one-line commands in
+     *  Bengali / Roman Bengali / English / Hindi open the browser and act
+     *  immediately — no Gemini round-trip, no "thinking" chat first.
+     *  Search only searches; play plays the first result; login opens the
+     *  login page, tries, and reports what only the user can do
+     *  (password / OTP / CAPTCHA are never typed by the app). */
+    private static final String[][] BROWSER_SITES = {
+        {"YouTube","youtube|ইউটিউব|youtu.be|यूट्यूब","https://www.youtube.com/",
+         "https://www.youtube.com/results?search_query=","https://accounts.google.com/ServiceLogin?service=youtube"},
+        {"GitHub","github|git hub|গিটহাব|गिटहब","https://github.com/",
+         "https://github.com/search?q=","https://github.com/login"},
+        {"Facebook","facebook|ফেসবুক|फेसबुक|fb","https://www.facebook.com/",
+         "https://www.facebook.com/search/top?q=","https://www.facebook.com/login"},
+        {"Messenger","messenger|মেসেঞ্জার","https://www.messenger.com/","","https://www.messenger.com/"},
+        {"Instagram","instagram|ইনস্টাগ্রাম|insta","https://www.instagram.com/",
+         "https://www.instagram.com/explore/search/keyword/?q=","https://www.instagram.com/accounts/login/"},
+        {"TikTok","tiktok|টিকটক","https://www.tiktok.com/",
+         "https://www.tiktok.com/search?q=","https://www.tiktok.com/login"},
+        {"X","twitter|টুইটার","https://x.com/","https://x.com/search?q=","https://x.com/i/flow/login"},
+        {"Telegram","telegram|টেলিগ্রাম","https://web.telegram.org/","","https://web.telegram.org/"},
+        {"WhatsApp","whatsapp|whats app|হোয়াটসঅ্যাপ","https://web.whatsapp.com/","","https://web.whatsapp.com/"},
+        {"Gmail","gmail|জিমেইল","https://mail.google.com/",
+         "https://mail.google.com/mail/u/0/#search/","https://accounts.google.com/"},
+        {"Google","google|গুগল|गूगल","https://www.google.com/",
+         "https://www.google.com/search?q=","https://accounts.google.com/"},
+        {"ChatGPT","chatgpt|chat gpt|চ্যাটজিপিটি","https://chatgpt.com/",
+         "https://chatgpt.com/?q=","https://chatgpt.com/auth/login"},
+        {"Claude","claude|ক্লড","https://claude.ai/","","https://claude.ai/login"},
+        {"Gemini","gemini|জেমিনি","https://gemini.google.com/","","https://accounts.google.com/"},
+        {"Cloudflare","cloudflare|ক্লাউডফ্লেয়ার","https://dash.cloudflare.com/","","https://dash.cloudflare.com/login"},
+        {"AdMob","admob","https://admob.google.com/","","https://admob.google.com/"},
+        {"Play Store","play store|প্লে স্টোর","https://play.google.com/store",
+         "https://play.google.com/store/search?q=","https://accounts.google.com/"},
+        {"Wikipedia","wikipedia|উইকিপিডিয়া","https://bn.wikipedia.org/",
+         "https://bn.wikipedia.org/w/index.php?search=","https://bn.wikipedia.org/wiki/Special:UserLogin"},
+        {"Daraz","daraz|দারাজ","https://www.daraz.com.bd/",
+         "https://www.daraz.com.bd/catalog/?q=","https://member.daraz.com.bd/user/login"},
+        {"Amazon","amazon|অ্যামাজন","https://www.amazon.com/",
+         "https://www.amazon.com/s?k=","https://www.amazon.com/ap/signin"},
+        {"Spotify","spotify","https://open.spotify.com/",
+         "https://open.spotify.com/search/","https://accounts.spotify.com/login"},
+        {"Netflix","netflix","https://www.netflix.com/",
+         "https://www.netflix.com/search?q=","https://www.netflix.com/login"},
+    };
+
+    private String[] findBrowserSite(String m) {
+        for (String[] site : BROWSER_SITES) {
+            for (String alias : site[1].split("\\|")) {
+                if (m.contains(alias)) return site;
             }
-        } else {
-            return false;
         }
+        if (m.matches(".*(^|\\s)x(\\s|$|\\s+(kholo|open|login|search)).*"))
+            return BROWSER_SITES[6];
+        return null;
+    }
+
+    private void browserReply(String reply) {
         addBubble(reply, false);
         setHeaderStatus("🌐 Browser চলছে…", true);
+        appendModelHistory(historyKey(), reply);
+        scrollChatToBottom();
+    }
+
+    private void appendModelHistory(String histKey, String reply) {
         try {
             JSONObject modelTurn = new JSONObject();
             modelTurn.put("role", "model");
             JSONArray parts = new JSONArray();
             parts.put(new JSONObject().put("text", reply));
             modelTurn.put("parts", parts);
-            history().put(modelTurn);
+            historyFor(histKey).put(modelTurn);
             saveConversations();
         } catch (Exception ignored) {}
-        scrollChatToBottom();
-        return true;
     }
+
+    private boolean tryAutoBrowse(String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(Locale.US).trim();
+        if (m.isEmpty() || m.length() > 300) return false;
+        // How/why questions are chat, not commands.
+        if (containsAny(m, "কিভাবে","কীভাবে","kivabe","how to","how do","কেন ",
+                "why ","कैसे","क्यों","ki hobe","কি হবে")) return false;
+        boolean login = containsAny(m, "login","log in","sign in","সাইন ইন",
+                "লগইন","লগ ইন","लॉगिन","लॉग इन","signin");
+        String[] manage = {"post","publish","analytics","upload","subscribe",
+            "schedule","comment","পোস্ট","আপলোড","অ্যানালিটিক্স"};
+        if (!login) for (String w : manage) if (m.contains(w)) return false;
+        boolean play = containsAny(m, "play","chalao","chalu koro","chalu karo",
+                "চালাও","চালু করো","চালু করে","চালিয়ে","শোনাও","শুনতে চাই","শুনব",
+                "lagao","লাগাও","bajao","बजाओ","चलाओ","चालू करो","चालू कर",
+                "सुनाओ","listen","watch koro","দেখতে চাই","dekhte chai");
+        boolean search = containsAny(m, "search","খোঁজ","খুঁজ","সার্চ","find",
+                "khojo","खोजो","सर्च","ढूंढो","search dao","search koro");
+        boolean open = containsAny(m, "open","kholo","khule dao","খোলো","খুলো",
+                "খুলে দাও","খুলে","jao","যাও","ঢোকো","dhoko","browser","ব্রাউজার",
+                "website","ওয়েবসাইট","खोलो","जाओ","ब्राउज़र","visit","নিয়ে যাও",
+                "le jao","chalao browser");
+        boolean song = containsAny(m, "গান","song","music","gana","गाना","गाने");
+        boolean video = containsAny(m, "ভিডিও","video","वीडियो");
+        boolean pause = containsAny(m, "pause","থামাও","বন্ধ করো","bondho koro",
+                "band karo","रोको","बंद करो","stop koro");
+        String[] site = findBrowserSite(m);
+        String q = cleanBrowseQuery(msg);
+        String url = extractUrl(msg);
+        if (url == null) url = extractDomain(msg);
+
+        // Pause / close: instant, only when it clearly means the browser/media.
+        if (pause && (song || video || site != null
+                || containsAny(m,"browser","ব্রাউজার","music"))) {
+            if (containsAny(m,"browser","ব্রাউজার") && !song && !video) {
+                browser().closePanel(false);
+                browserReply("🌐 Browser বন্ধ করেছি।");
+            } else {
+                browser().pauseCurrent();
+                browserReply("⏸️ থামিয়েছি। আবার চালাতে বললেই চালাব।");
+            }
+            return true;
+        }
+
+        if (site != null) {
+            String name = site[0];
+            if (login) {
+                final String histKey = historyKey();
+                final String siteName = name;
+                browser().openLogin(name, site[4],
+                        new BrowserTool.LoginListener() {
+                    public void onLoginState(String st, String state, String u) {
+                        String r;
+                        if ("logged_in".equals(state))
+                            r = "✅ " + siteName + "-এ আগেই login করা আছে — সরাসরি ঢুকে গেছি।";
+                        else if ("captcha".equals(state))
+                            r = "⚠️ " + siteName + " CAPTCHA/verify চাইছে — এটা আমি পারব না, browser-এ তুমি নিজে করো।";
+                        else if ("qr".equals(state))
+                            r = "⚠️ " + siteName + " QR scan চাইছে — ফোন দিয়ে scan করো, এটা আমি পারব না।";
+                        else if ("password".equals(state))
+                            r = "🔐 " + siteName + " login page খুলেছি। Password/OTP আমি দিতে পারব না — browser-এ তুমি নিজে লিখে login করো।";
+                        else
+                            r = "🌐 " + siteName + " খুলেছি। Login-এর password/OTP লাগলে browser-এ তুমি নিজে দাও — ওটা আমি পারব না।";
+                        if (histKey.equals(historyKey())) addBubble(r, false);
+                        setHeaderStatus("🌐 " + siteName, false);
+                        appendModelHistory(histKey, r);
+                        scrollChatToBottom();
+                    }
+                });
+                browserReply("🔐 " + name + " login খুলছি…");
+                return true;
+            }
+            if (play) {
+                if ("YouTube".equals(name)) { playOnYouTube(q, song); return true; }
+                if (!q.isEmpty() && !site[3].isEmpty()) {
+                    browser().openInstant(siteSearchUrl(site, q), true,
+                            "▶ " + name + " খুলছে…");
+                    browserReply("▶ " + name + "-এ \"" + q + "\" চালাচ্ছি…");
+                } else {
+                    browser().openInstant(site[2], true, "▶ " + name + " খুলছে…");
+                    browserReply("▶ " + name + " খুলে চালাচ্ছি…");
+                }
+                return true;
+            }
+            if (search) {
+                if (q.isEmpty()) q = song ? "popular song" : (video ? "popular video" : "");
+                if ("YouTube".equals(name)) {
+                    browser().openYouTube(q, false);
+                    browserReply(q.isEmpty() ? "▶ YouTube খুলছি…"
+                            : "🔎 YouTube-এ \"" + q + "\" search করছি…");
+                } else if (!q.isEmpty() && !site[3].isEmpty()) {
+                    browser().openInstant(siteSearchUrl(site, q), false,
+                            "🔎 " + name + " খুলছে…");
+                    browserReply("🔎 " + name + "-এ \"" + q + "\" search করছি…");
+                } else {
+                    browser().openInstant(site[2], false, "🌐 " + name + " খুলছে…");
+                    browserReply("🌐 " + name + " খুলেছি"
+                            + (q.isEmpty() ? "।" : " — এখানে সরাসরি search link নেই, ভেতরে \"" + q + "\" লিখে search করো।"));
+                }
+                if (!q.isEmpty()) prefs.edit().putString("last_browse_query", q).apply();
+                return true;
+            }
+            if (open || m.split("\\s+").length <= 3) {
+                browser().openInstant(site[2], false, "🌐 " + name + " খুলছে…");
+                browserReply("🌐 " + name + " খুলছি…");
+                return true;
+            }
+            return false; // site mentioned in a sentence: normal chat
+        }
+
+        if ((song || video) && play) { playOnYouTube(q, song); return true; }
+        if ((song || video) && search) {
+            if (q.isEmpty()) q = song ? "popular song" : "popular video";
+            browser().openYouTube(q, false);
+            prefs.edit().putString("last_browse_query", q).apply();
+            browserReply("🔎 YouTube-এ \"" + q + "\" search করছি…");
+            return true;
+        }
+        if (login && url != null) {
+            String loginUrl = url.startsWith("http") ? url : "https://" + url;
+            browser().openInstant(loginUrl, false, "🔐 Login খুলছে…");
+            browserReply("🔐 Login page খুলছি: " + loginUrl
+                    + " — password/OTP লাগলে তুমি নিজে দাও।");
+            return true;
+        }
+        if (url != null && (open || search || play || m.split("\\s+").length <= 2)) {
+            browser().openInstant(url, play, "🌐 Browser খুলছে…");
+            browserReply("🌐 Browser খুলছি: " + url);
+            return true;
+        }
+        if (search && !q.isEmpty()) {
+            try {
+                browser().openInstant("https://www.google.com/search?q="
+                        + java.net.URLEncoder.encode(q, "UTF-8"), false,
+                        "🔎 Search করছি…");
+                prefs.edit().putString("last_browse_query", q).apply();
+                browserReply("🔎 \"" + q + "\" search করছি…");
+                return true;
+            } catch (Exception e) { return false; }
+        }
+        if (open) {
+            if (containsAny(m, "file","photo","ছবি","app","settings","সেটিংস",
+                    "door","দরজা")) return false;
+            if (!q.isEmpty()) {
+                try {
+                    browser().openInstant("https://www.google.com/search?q="
+                            + java.net.URLEncoder.encode(q, "UTF-8"), false,
+                            "🌐 Browser খুলছে…");
+                    browserReply("🌐 Browser-এ \"" + q + "\" খুলছি…");
+                    return true;
+                } catch (Exception e) { return false; }
+            }
+            browser().showPanel();
+            browserReply("🌐 Browser খুলেছি।");
+            return true;
+        }
+        return false;
+    }
+
+    private String siteSearchUrl(String[] site, String q) {
+        try {
+            String enc = java.net.URLEncoder.encode(q, "UTF-8");
+            if ("Gmail".equals(site[0]) || "Spotify".equals(site[0]))
+                return site[3] + enc.replace("+", "%20");
+            return site[3] + enc;
+        } catch (Exception e) { return site[2]; }
+    }
+
+    private void playOnYouTube(String q, boolean song) {
+        if (q == null || q.trim().isEmpty()) {
+            String cur = browser().currentUrl();
+            if (cur != null && (cur.contains("youtube.com")
+                    || cur.contains("youtu.be"))) {
+                browser().playCurrent();
+                browserReply("▶ চালাচ্ছি…");
+                return;
+            }
+            q = prefs.getString("last_browse_query", "");
+            if (q.isEmpty()) q = song ? "popular song" : "trending video";
+        }
+        browser().openYouTube(q, true);
+        prefs.edit().putString("last_browse_query", q).apply();
+        browserReply("▶ YouTube খুলে \"" + q + "\" চালাচ্ছি…");
+    }
+
     private boolean containsAny(String m, String... words) {
         for (String w : words) if (m.contains(w)) return true;
         return false;
     }
     private String extractUrl(String msg) {
         for (String tok : msg.split("\\s+")) {
-            String t = tok.trim();
+            String t = tok.trim().replaceAll("[।,.!?]+$", "");
             if (t.startsWith("http://") || t.startsWith("https://")
                     || t.startsWith("www.")) return t;
         }
         return null;
     }
-    /** Strip trigger words, keep the actual search query. */
+    private String extractDomain(String msg) {
+        for (String tok : msg.split("\\s+")) {
+            String t = tok.trim().replaceAll("[।,.!?]+$", "");
+            if (t.matches("[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+(/\\S*)?")
+                    && t.matches(".*\\.(com|net|org|io|ai|co|bd|in|dev|app|me|tv|xyz)(/.*)?"))
+                return t;
+        }
+        return null;
+    }
+    /** Strip trigger/site/filler words (BN/Roman/EN/Hindi), keep the query. */
     private String cleanBrowseQuery(String msg) {
         String q = " " + msg + " ";
-        String[] strip = {"youtube","ইউটিউব","youtu.be","search","সার্চ","খোঁজো",
-            "খুঁজো","খোঁজ","খুঁজে","find","play","চালাও","চালিয়ে","চালা","শোনাও",
-            "শুনতে চাই","শুনবো","শুনব","শুনি","listen","watch","দেখতে চাই",
-            "দেখাও","দেখো","open","খোলো","খুলো","খুলে দাও","খুলে","browser",
-            "ব্রাউজার","website","ওয়েবসাইট","ঢোকো","গিয়ে","যাও","গান","song",
-            "music","ভিডিও","video","একটা","একটি","আমাকে","আমার জন্য","please",
-            "করো","করে দাও","করে","দাও","লাগাও","এ","তে","থেকে","in","on","the","a"};
-        for (String w : strip) {
-            q = q.replaceAll("(?i)(^|\\s)" + java.util.regex.Pattern.quote(w)
-                    + "(?=\\s|$|[।,.!?])", " ");
+        String[] phrases = {"খুলে দাও","চালু করো","চালু করে দাও","শুনতে চাই",
+            "দেখতে চাই","search dao","search koro","search karo","chalu koro",
+            "chalu karo","khule dao","le jao","নিয়ে যাও","चालू करो","log in",
+            "sign in","whats app","git hub","chat gpt","play store"};
+        for (String p : phrases)
+            q = q.replaceAll("(?i)" + java.util.regex.Pattern.quote(p), " ");
+        java.util.HashSet<String> strip = new java.util.HashSet<String>(
+            java.util.Arrays.asList(
+            "youtube","ইউটিউব","youtu.be","यूट्यूब","github","গিটহাব","गिटहब",
+            "facebook","ফেসবুক","फेसबुक","fb","messenger","মেসেঞ্জার","instagram",
+            "ইনস্টাগ্রাম","insta","tiktok","টিকটক","twitter","টুইটার","x","telegram",
+            "টেলিগ্রাম","whatsapp","হোয়াটসঅ্যাপ","gmail","জিমেইল","google","গুগল",
+            "गूगल","chatgpt","চ্যাটজিপিটি","claude","ক্লড","gemini","জেমিনি",
+            "cloudflare","ক্লাউডফ্লেয়ার","admob","wikipedia","উইকিপিডিয়া","daraz",
+            "দারাজ","amazon","অ্যামাজন","spotify","netflix",
+            "search","সার্চ","খোঁজো","খুঁজো","খোঁজ","খুঁজে","find","khojo","खोजो",
+            "सर्च","ढूंढो","play","চালাও","চালিয়ে","চালা","chalao","শোনাও","শুনবো",
+            "শুনব","শুনি","listen","watch","দেখাও","দেখো","open","খোলো","খুলো",
+            "খুলে","kholo","browser","ব্রাউজার","ब्राउज़र","website","ওয়েবসাইট",
+            "ঢোকো","dhoko","গিয়ে","যাও","jao","जाओ","खोलो","चलाओ","बजाओ","सुनाओ",
+            "login","লগইন","लॉगिन","signin","গান","song","music","gana","गाना",
+            "गाने","ভিডিও","video","वीडियो","একটা","একটি","ekta","ek","एक","আমাকে",
+            "আমার","amar","मेरा","मेरी","জন্য","please","করো","করে","দাও","dao",
+            "koro","karo","करो","lagao","লাগাও","bajao","এ","তে","থেকে","এর","কে",
+            "e","te","me","par","pe","in","on","the","a","an","of","er","ta","টি",
+            "টা","na","না","to","তো","আবার","abar","phir","फिर"));
+        StringBuilder out = new StringBuilder();
+        for (String tok : q.split("\\s+")) {
+            String t = tok.trim().replaceAll("^[।,.!?\"']+|[।,.!?\"']+$", "");
+            if (t.isEmpty()) continue;
+            String low = t.toLowerCase(Locale.US);
+            if (strip.contains(low)) continue;
+            boolean drop = false;
+            for (String[] site : BROWSER_SITES) {
+                for (String alias : site[1].split("\\|")) {
+                    if (low.startsWith(alias)) {
+                        String rest = low.substring(alias.length());
+                        if (rest.equals("e") || rest.equals("te")
+                                || rest.equals("এ") || rest.equals("তে")
+                                || rest.equals("য়") || rest.equals("এর")
+                                || rest.equals("me") || rest.equals("par"))
+                            drop = true;
+                    }
+                }
+            }
+            if (!drop) out.append(t).append(' ');
         }
-        return q.replaceAll("[।,.!?]+", " ").replaceAll("\\s+", " ").trim();
+        return out.toString().trim();
     }
 
     private void callGemini(final int depth) {
@@ -6293,6 +7611,56 @@ public class MainActivity extends Activity {
         } else if (requestCode == REQ_PROFILE_PIC) {
             prefs.edit().putString("profile_uri", uri.toString()).apply();
             showProfile();
+        } else if (requestCode == REQ_CHAT_FILE) {
+            try {
+                String name = "file.txt"; long size = 0;
+                Cursor cur = null;
+                try {
+                    cur = getContentResolver().query(uri,
+                            new String[]{OpenableColumns.DISPLAY_NAME,
+                                    OpenableColumns.SIZE}, null, null, null);
+                    if (cur != null && cur.moveToFirst()) {
+                        int ni = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        int si = cur.getColumnIndex(OpenableColumns.SIZE);
+                        if (ni >= 0) name = cur.getString(ni);
+                        if (si >= 0 && !cur.isNull(si)) size = cur.getLong(si);
+                    }
+                } catch (Exception ignored) {
+                } finally { if (cur != null) cur.close(); }
+                String mime = getContentResolver().getType(uri);
+                if (mime == null) mime = mimeForExt(extOf(name));
+                if (mime.startsWith("image/")) {
+                    Bitmap bmp = loadBitmap(uri, 1024);
+                    if (bmp == null) throw new Exception("ছবি পড়া গেল না");
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 85, out);
+                    pendingImage = out.toByteArray();
+                    pendingImageMime = "image/jpeg";
+                    attachLabel.setText("🖼️ " + name + " attach হয়েছে — এখন message পাঠাও");
+                } else {
+                    if (size > 2_000_000) throw new Exception("File অনেক বড় (2MB-এর বেশি)");
+                    InputStream in = getContentResolver().openInputStream(uri);
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192]; int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        if (out.size() > 2_000_000) break;
+                    }
+                    in.close();
+                    byte[] bytes = out.toByteArray();
+                    String text = "pdf".equals(extOf(name))
+                            ? extractPdfText(bytes)
+                            : new String(bytes, "UTF-8");
+                    if (text == null || text.trim().isEmpty())
+                        throw new Exception("এই file থেকে লেখা পড়া গেল না (scanned PDF হলে হবে না)");
+                    pendingFileName = name;
+                    pendingFileText = text;
+                    pendingFileMime = mime;
+                    attachLabel.setText("📎 " + name + " attach হয়েছে — edit/জিজ্ঞেস করো, যেমন: প্রথম অংশটা রেখে বাকিটা ঠিক করো");
+                }
+            } catch (Exception e) {
+                Toast.makeText(this, "❌ " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
         } else if (requestCode == REQ_CHAT_IMAGE) {
             try {
                 Bitmap bmp = loadBitmap(uri, 1024);
