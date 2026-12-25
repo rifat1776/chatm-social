@@ -102,12 +102,13 @@ public class MainActivity extends Activity {
     private static final String[] MCP_PRESET_URLS = {
             "https://mcp.rizamo.com/mcp", ""};
 
+    // Auto সবার উপরে + default; তারপর Cloudflare, তারপর Gemini models
     private static final String[] MODEL_IDS = {
-            "auto", "gemini-helium", "gemini-4-hydrogen", "gemini-4-neon",
+            "auto", "cloudflare", "gemini-helium", "gemini-4-hydrogen", "gemini-4-neon",
             "gemini-4-carbon", "gemini-3.5-flash-lite", "gemini-3.8-flash",
             "gemini-3.6-flash", "gemini-3.1-flash-lite"};
     private static final String[] MODEL_LABELS = {
-            "⚡ Auto (সব মডেল একসঙ্গে)", "Gemini Helium", "Gemini 4 Hydrogen",
+            "⚡ Auto (সব মডেল একসঙ্গে)", "☁️ Cloudflare (chat + ছবি)", "Gemini Helium", "Gemini 4 Hydrogen",
             "Gemini 4 Neon (paid)", "Gemini 4 Carbon (paid)",
             "Gemini 3.5 Flash-Lite (fastest)", "Gemini 3.8 Flash",
             "Gemini 3.6 Flash", "Gemini 3.1 Flash-Lite"};
@@ -4590,8 +4591,105 @@ public class MainActivity extends Activity {
             addBubble("❌ " + e.getMessage(), false);
             return;
         }
+        if (tryGenerateImage(msg)) return;
         if (tryAutoBrowse(msg)) return;
         callGemini(0);
+    }
+
+
+    /** "ছবি বানাও ..." -> server FLUX image, chat-এই দেখায়। */
+    private boolean tryGenerateImage(final String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(Locale.US).trim();
+        if (m.isEmpty() || m.length() > 500) return false;
+        String[] manage = {"post","publish","upload","পোস্ট","আপলোড","thumbnail","থাম্বনেইল"};
+        for (String w : manage) if (m.contains(w)) return false;
+        boolean imageWord = containsAny(m, "ছবি","image","photo","picture","ফটো","পিকচার","drawing","painting");
+        boolean makeWord = containsAny(m, "বানাও","বানিয়ে","তৈরি","আঁকো","এঁকে","draw","generate","create","make","দাও","চাই");
+        if (!imageWord || !makeWord) return false;
+        String prompt = cleanImagePrompt(msg);
+        if (prompt.isEmpty()) prompt = msg;
+        final String finalPrompt = prompt;
+        final TextView typing = addBubble("🎨 ছবি বানাচ্ছি…", false);
+        setHeaderStatus("🎨 Cloudflare ছবি বানাচ্ছে…", true);
+        final String histKey = historyKey();
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    byte[] bytes = GeminiClient.generateImage(finalPrompt);
+                    final Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                    if (bmp == null) throw new Exception("ছবি পড়া গেল না");
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            if (chatList != null && typing.getParent() == chatList) {
+                                chatList.removeView(typing);
+                            }
+                            addImageBubble(bmp, "🎨 " + finalPrompt);
+                            setHeaderStatus("☁️ Cloudflare ছবি তৈরি", false);
+                            try {
+                                JSONObject modelTurn = new JSONObject();
+                                modelTurn.put("role", "model");
+                                JSONArray parts = new JSONArray();
+                                parts.put(new JSONObject().put("text",
+                                        "🎨 ছবি বানানো হয়েছে: " + finalPrompt));
+                                modelTurn.put("parts", parts);
+                                historyFor(histKey).put(modelTurn);
+                                saveConversations();
+                            } catch (Exception ignored) {}
+                        }
+                    });
+                } catch (final Exception e) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            typing.setText("❌ ছবি বানানো গেল না: " + e.getMessage());
+                            setHeaderStatus("ছবি হয়নি", false);
+                        }
+                    });
+                }
+            }
+        }).start();
+        return true;
+    }
+
+    private String cleanImagePrompt(String msg) {
+        String q = " " + msg + " ";
+        String[] strip = {"ছবি","image","photo","picture","ফটো","পিকচার","বানাও",
+            "বানিয়ে দাও","বানিয়ে","তৈরি করো","তৈরি","আঁকো","এঁকে দাও","draw",
+            "generate","create","make","একটা","একটি","আমাকে","আমার জন্য","please",
+            "করে দাও","করো","দাও","চাই","of","a","an","the"};
+        for (String w : strip) {
+            q = q.replaceAll("(?i)(^|\\s)" + java.util.regex.Pattern.quote(w)
+                    + "(?=\\s|$|[।,.!?])", " ");
+        }
+        return q.replaceAll("[।,.!?]+", " ").replaceAll("\\s+", " ").trim();
+    }
+
+    private void addImageBubble(Bitmap bmp, String caption) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(8), dp(8), dp(8), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(CARD_COLOR);
+        bg.setCornerRadius(dp(18));
+        box.setBackground(bg);
+        int maxW = (int) (getResources().getDisplayMetrics().widthPixels * 0.82);
+        ImageView iv = new ImageView(this);
+        iv.setImageBitmap(bmp);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setAdjustViewBounds(true);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(maxW - dp(16),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(iv);
+        TextView cap = text(caption, 13, HINT_TEXT, false);
+        cap.setPadding(dp(4), dp(6), dp(4), dp(2));
+        box.addView(cap);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.START;
+        lp.setMargins(dp(4), dp(4), dp(4), dp(4));
+        box.setLayoutParams(lp);
+        chatList.addView(box);
+        scrollChatToBottom();
     }
 
     /** Deterministic auto-browse: search/play/open requests open the

@@ -34,6 +34,8 @@ public class GeminiClient {
     }
 
     private static final String SERVER_CHAT = "https://chatm-server.rifathossainraa17.workers.dev/chat";
+    private static final String SERVER_IMAGE = "https://chatm-server.rifathossainraa17.workers.dev/image";
+    public static final String CLOUDFLARE_ID = "cloudflare";
 
     /** Auto chain: speed + reliability order (Dec 2026 lineup). */
     public static final String[] AUTO_CHAIN = {
@@ -59,7 +61,7 @@ public class GeminiClient {
     public GeminiClient(String model, String lastWorking) {
         String m = (model == null || model.trim().isEmpty()) ? "auto" : model.trim();
         // Server allowlist only; unknown/custom ids fall back to Auto.
-        boolean known = "auto".equals(m) || "gemini-4-neon".equals(m)
+        boolean known = "auto".equals(m) || CLOUDFLARE_ID.equals(m) || "gemini-4-neon".equals(m)
                 || "gemini-4-carbon".equals(m);
         for (String a : AUTO_CHAIN) if (a.equals(m)) known = true;
         this.selected = known ? m : "auto";
@@ -68,6 +70,7 @@ public class GeminiClient {
 
     public static String displayName(String model) {
         if (model == null || model.isEmpty()) return "Gemini";
+        if (model.equals(CLOUDFLARE_ID)) return "Cloudflare";
         if (model.equals("gemini-helium")) return "Helium";
         if (model.equals("gemini-4-hydrogen")) return "Hydrogen";
         if (model.equals("gemini-4-neon")) return "Neon";
@@ -325,8 +328,9 @@ public class GeminiClient {
     private JSONObject serverBody(boolean stream, JSONArray contents,
                                   String systemInstruction, JSONArray tools,
                                   String thinkingLevel) throws Exception {
-        String shapeModel = "auto".equals(selected)
-                ? (lastWorking.isEmpty() ? AUTO_CHAIN[0] : lastWorking) : selected;
+        String shapeModel = ("auto".equals(selected) || CLOUDFLARE_ID.equals(selected))
+                ? (lastWorking.isEmpty() || CLOUDFLARE_ID.equals(lastWorking)
+                        ? AUTO_CHAIN[0] : lastWorking) : selected;
         JSONObject body = new JSONObject();
         body.put("model", selected);
         body.put("stream", stream);
@@ -496,6 +500,39 @@ public class GeminiClient {
         } catch (Exception e) {
             if (conn != null) conn.disconnect();
             throw new ModelFailure("Network সমস্যা: " + e.getMessage(), false);
+        }
+    }
+
+    /** Cloudflare FLUX image via server POST /image. Returns image bytes. */
+    public static byte[] generateImage(String prompt) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(SERVER_IMAGE).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(120000);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("X-App-Token", ServerToken.value());
+            JSONObject body = new JSONObject();
+            body.put("prompt", prompt);
+            body.put("steps", 4);
+            writeBody(conn, body);
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                throw new Exception(describeError(code, readAll(conn.getErrorStream())));
+            }
+            InputStream in = conn.getInputStream();
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            in.close();
+            byte[] bytes = out.toByteArray();
+            if (bytes.length == 0) throw new Exception("খালি ছবি এসেছে");
+            return bytes;
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 

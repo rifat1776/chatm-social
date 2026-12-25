@@ -17,6 +17,8 @@ MAX_BODY_BYTES = "8388608"
 # Browser থেকে ডাকলে কোন origin চলবে; Android app-এর জন্য "*" ঠিক আছে,
 # কারণ আসল check হলো X-App-Token + daily limit।
 ALLOWED_ORIGIN = "*"
+# প্রতি IP প্রতিদিন ছবি বানানোর limit
+IMAGE_DAILY_LIMIT_PER_IP = "30"
 
 # Daily limit-এর count রাখার জন্য KV namespace লাগবে।
 # প্রথমে বানাও:  npx wrangler kv namespace create RATE_LIMIT_KV
@@ -24,3 +26,7 @@ ALLOWED_ORIGIN = "*"
 [[kv_namespaces]]
 binding = "RATE_LIMIT_KV"
 id = "9e583197beaa4f5ab0f7a2eb12fff7bd"
+
+# Cloudflare Workers AI binding (chat fallback + FLUX image; API key লাগে না)
+[ai]
+binding = "AI"

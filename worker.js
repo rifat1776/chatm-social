@@ -7,7 +7,8 @@
  * Endpoint:
  *   GET  /health  -> server ঠিক আছে কিনা (key দেখায় না)
  *   GET  /models  -> অনুমোদিত model list (X-App-Token লাগবে)
- *   POST /chat    -> Gemini generateContent / streamGenerateContent proxy
+ *   POST /chat    -> Gemini proxy; Gemini fail হলে Cloudflare Workers AI fallback
+ *   POST /image   -> Cloudflare Workers AI FLUX image (prompt -> image bytes)
  *
  * POST /chat body (app-এর বর্তমান GeminiClient-এর সঙ্গে মিলিয়ে):
  * {
@@ -33,6 +34,10 @@
  */
 
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
+// Cloudflare Workers AI (env.AI binding; আলাদা API key লাগে না)
+const CF_CHAT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+const CLOUDFLARE_MODEL_ID = "cloudflare"; // app model picker-এর id
 
 // ChatM Social-এর Auto router-এর সঙ্গে হুবহু একই chain (GeminiClient.AUTO_CHAIN)
 const AUTO_CHAIN = [
@@ -47,6 +52,7 @@ const AUTO_CHAIN = [
 // Settings-এ manually বেছে নেওয়া যায় এমন model-ও allowlist-এ আছে।
 // এর বাইরের কোনো model (custom model সহ) server দিয়ে চলবে না।
 const ALLOWED_MODELS = new Set([
+  CLOUDFLARE_MODEL_ID,
   ...AUTO_CHAIN,
   "gemini-4-neon",
   "gemini-4-carbon",
@@ -72,6 +78,7 @@ export default {
         geminiKeyCount: [env.GEMINI_API_KEY, env.GEMINI_API_KEY_2].filter(Boolean).length,
         appTokenConfigured: Boolean(env.APP_TOKEN),
         rateLimitKvConfigured: Boolean(env.RATE_LIMIT_KV),
+        workersAiConfigured: Boolean(env.AI),
       });
     }
 
@@ -82,7 +89,16 @@ export default {
         ok: true,
         autoChain: AUTO_CHAIN,
         allowedModels: [...ALLOWED_MODELS],
+        cloudflare: { chatModel: CF_CHAT_MODEL, imageModel: CF_IMAGE_MODEL,
+          configured: Boolean(env.AI) },
       });
+    }
+
+    if (url.pathname === "/image") {
+      if (request.method !== "POST") {
+        return json(env, { ok: false, error: "POST ব্যবহার করো" }, 405);
+      }
+      return handleImage(request, env, ctx);
     }
 
     if (url.pathname === "/chat") {
@@ -97,8 +113,8 @@ export default {
 };
 
 async function handleChat(request, env, ctx) {
-  if (!env.GEMINI_API_KEY && !env.GEMINI_API_KEY_2) {
-    return json(env, { ok: false, error: "Server-এ GEMINI_API_KEY বসানো হয়নি" }, 500);
+  if (!env.GEMINI_API_KEY && !env.GEMINI_API_KEY_2 && !env.AI) {
+    return json(env, { ok: false, error: "Server-এ GEMINI_API_KEY / Workers AI বসানো হয়নি" }, 500);
   }
 
   const authError = checkAppToken(request, env);
@@ -143,7 +159,7 @@ async function handleChat(request, env, ctx) {
     return json(env, { ok: false, error: "contents array লাগবে" }, 400);
   }
 
-  const limit = await consumeDailyQuota(request, env);
+  const limit = await consumeDailyQuota(request, env, "chat");
   if (!limit.allowed) {
     return json(env, {
       ok: false,
@@ -158,6 +174,12 @@ async function handleChat(request, env, ctx) {
   }
 
   const stream = payload.stream === true;
+  if (modelInput === CLOUDFLARE_MODEL_ID) {
+    const cf = await callWorkersAiChat(env, geminiRequest, stream, limit);
+    if (cf) return cf;
+    return json(env, { ok: false,
+      error: "Cloudflare Workers AI এখন উত্তর দিতে পারল না (binding/deploy check করো)" }, 503);
+  }
   const chain = modelInput === "auto" ? AUTO_CHAIN : [modelInput, ...AUTO_CHAIN.filter((m) => m !== modelInput)];
   const errors = [];
 
@@ -199,6 +221,10 @@ async function handleChat(request, env, ctx) {
     break; // অন্য error-এ পরের model
    }
   }
+
+  // Gemini chain পুরো fail হলে Cloudflare Workers AI fallback (binding থাকলে)
+  const cfFallback = await callWorkersAiChat(env, geminiRequest, stream, limit);
+  if (cfFallback) return cfFallback;
 
   return json(env, {
     ok: false,
@@ -283,8 +309,8 @@ function timingSafeEqual(a, b) {
  * count সামান্য কম ধরা পড়তে পারে। ছোট app-এর জন্য এটা যথেষ্ট;
  * কঠোর limit লাগলে Durable Object ব্যবহার করতে হবে।
  */
-async function consumeDailyQuota(request, env) {
-  const limit = positiveInt(env.DAILY_LIMIT_PER_IP, DEFAULT_DAILY_LIMIT);
+async function consumeDailyQuota(request, env, kind = "chat", limitOverride) {
+  const limit = limitOverride || positiveInt(env.DAILY_LIMIT_PER_IP, DEFAULT_DAILY_LIMIT);
   if (!env.RATE_LIMIT_KV) {
     return { allowed: true, limit, used: 0, kvMissing: true };
   }
@@ -293,7 +319,7 @@ async function consumeDailyQuota(request, env) {
     || (request.headers.get("x-forwarded-for") || "").split(",")[0].trim()
     || "unknown";
   const day = dhakaDateKey(new Date());
-  const key = `chat:${day}:${ip}`;
+  const key = `${kind}:${day}:${ip}`;
 
   const current = Number(await env.RATE_LIMIT_KV.get(key)) || 0;
   if (current >= limit) {
@@ -326,6 +352,120 @@ function isKeyError(status, body) {
 function positiveInt(value, fallback) {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? Math.floor(number) : fallback;
+}
+
+
+/** Gemini contents -> Workers AI chat messages (text only; tool/image parts
+ *  সংক্ষেপে text হিসেবে যায়, যাতে fallback কখনো crash না করে)। */
+function geminiToMessages(geminiRequest) {
+  const messages = [];
+  const sysParts = geminiRequest.systemInstruction?.parts || [];
+  const sysText = sysParts.map((p) => p.text || "").join("\n").trim();
+  if (sysText) messages.push({ role: "system", content: sysText.slice(0, 6000) });
+  for (const turn of geminiRequest.contents || []) {
+    const texts = [];
+    for (const part of turn.parts || []) {
+      if (part.text) texts.push(part.text);
+      else if (part.functionCall) texts.push("[tool call: " + (part.functionCall.name || "") + "]");
+      else if (part.functionResponse) texts.push("[tool result: " +
+        JSON.stringify(part.functionResponse.response || {}).slice(0, 2000) + "]");
+      else if (part.inlineData) texts.push("[ছবি attach করা হয়েছে]");
+    }
+    const content = texts.join("\n").trim();
+    if (!content) continue;
+    messages.push({ role: turn.role === "model" ? "assistant" : "user",
+      content: content.slice(0, 12000) });
+  }
+  return messages.slice(-24);
+}
+
+/** Workers AI chat; উত্তর Gemini আকারে (JSON বা SSE) ফেরত, app অপরিবর্তিত।
+ *  Binding না থাকলে / fail হলে null। */
+async function callWorkersAiChat(env, geminiRequest, stream, limit) {
+  if (!env.AI || typeof env.AI.run !== "function") return null;
+  try {
+    const messages = geminiToMessages(geminiRequest);
+    if (!messages.length) return null;
+    const out = await env.AI.run(CF_CHAT_MODEL, {
+      messages,
+      max_tokens: 2048,
+    });
+    const text = String(out?.response ?? out?.result?.response ?? "").trim();
+    if (!text) return null;
+    const payload = { candidates: [{ content: { role: "model",
+      parts: [{ text }] }, finishReason: "STOP" }] };
+    const headers = new Headers(corsHeaders(env));
+    headers.set("x-model-used", CLOUDFLARE_MODEL_ID);
+    if (limit) {
+      headers.set("x-ratelimit-limit", String(limit.limit));
+      headers.set("x-ratelimit-remaining",
+        String(Math.max(0, limit.limit - limit.used)));
+    }
+    headers.set("cache-control", "no-store");
+    if (stream) {
+      headers.set("content-type", "text/event-stream; charset=utf-8");
+      return new Response("data: " + JSON.stringify(payload) + "\n\n",
+        { status: 200, headers });
+    }
+    headers.set("content-type", "application/json; charset=utf-8");
+    return new Response(JSON.stringify(payload), { status: 200, headers });
+  } catch {
+    return null;
+  }
+}
+
+/** POST /image {prompt, steps?} -> FLUX image bytes (image/jpeg|png)।
+ *  X-App-Token + আলাদা per-IP daily limit (IMAGE_DAILY_LIMIT_PER_IP, default 30)। */
+async function handleImage(request, env, ctx) {
+  const authError = checkAppToken(request, env);
+  if (authError) return authError;
+  if (!env.AI || typeof env.AI.run !== "function") {
+    return json(env, { ok: false,
+      error: "Workers AI binding বসানো হয়নি — wrangler.toml-এ [ai] দিয়ে deploy করো" }, 503);
+  }
+  let payload;
+  try { payload = await request.json(); }
+  catch { return json(env, { ok: false, error: "JSON ঠিক নেই" }, 400); }
+  const prompt = typeof payload.prompt === "string" ? payload.prompt.trim() : "";
+  if (!prompt) return json(env, { ok: false, error: "prompt লাগবে" }, 400);
+  if (prompt.length > 2048) {
+    return json(env, { ok: false, error: "prompt অনেক বড়" }, 413);
+  }
+  const limit = await consumeDailyQuota(request, env, "image",
+    positiveInt(env.IMAGE_DAILY_LIMIT_PER_IP, 30));
+  if (!limit.allowed) {
+    return json(env, { ok: false, error: "আজকের ছবির limit শেষ, কাল আবার try করো",
+      limit: limit.limit, used: limit.used }, 429);
+  }
+  const steps = Math.min(8, Math.max(1,
+    positiveInt(payload.steps, 4)));
+  try {
+    const out = await env.AI.run(CF_IMAGE_MODEL, { prompt, steps });
+    let bytes = null;
+    let contentType = "image/jpeg";
+    if (out && typeof out === "object" && typeof out.image === "string") {
+      // FLUX binding: { image: base64 }
+      const bin = atob(out.image);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    } else if (out instanceof ReadableStream || out instanceof ArrayBuffer
+        || ArrayBuffer.isView(out)) {
+      bytes = out;
+      contentType = "image/png";
+    }
+    if (!bytes) throw new Error("empty image");
+    const headers = new Headers(corsHeaders(env));
+    headers.set("content-type", contentType);
+    headers.set("cache-control", "no-store");
+    headers.set("x-model-used", CF_IMAGE_MODEL);
+    headers.set("x-ratelimit-limit", String(limit.limit));
+    headers.set("x-ratelimit-remaining",
+      String(Math.max(0, limit.limit - limit.used)));
+    return new Response(bytes, { status: 200, headers });
+  } catch {
+    return json(env, { ok: false,
+      error: "ছবি বানানো গেল না, একটু পরে আবার try করো" }, 503);
+  }
 }
 
 function corsHeaders(env) {
