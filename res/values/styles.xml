@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark indigo theme (v3.2): deep indigo background, dark purple
+         surfaces, soft lavender text. No white surfaces anywhere,
+         including dialogs and popups. -->
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#120E2A</item>
+        <item name="android:statusBarColor">#1B1240</item>
+        <item name="android:navigationBarColor">#120E2A</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:colorAccent">#DB2777</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:textColorPrimary">#F1EFFF</item>
+        <item name="android:textColorSecondary">#B8B2D9</item>
+        <item name="android:textColorHint">#9A92C4</item>
+        <item name="android:editTextColor">#F1EFFF</item>
+        <item name="android:colorForeground">#F1EFFF</item>
+        <item name="android:popupBackground">#262052</item>
+        <item name="android:colorBackground">#262052</item>
+        <item name="android:alertDialogTheme">@style/DarkDialog</item>
+        <item name="android:datePickerDialogTheme">@style/DarkDialog</item>
+        <item name="android:timePickerDialogTheme">@style/DarkDialog</item>
+    </style>
+
+    <style name="DarkDialog" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">#262052</item>
+        <item name="android:colorBackground">#262052</item>
+        <item name="android:popupBackground">#262052</item>
+        <item name="android:colorAccent">#DB2777</item>
+        <item name="android:textColorPrimary">#F1EFFF</item>
+        <item name="android:textColorSecondary">#B8B2D9</item>
+        <item name="android:textColorHint">#9A92C4</item>
+        <item name="android:editTextColor">#F1EFFF</item>
+        <item name="android:colorForeground">#F1EFFF</item>
+    </style>
+</resources>
