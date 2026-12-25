@@ -4572,6 +4572,7 @@ public class MainActivity extends Activity {
         final boolean grounding = prefs.getBoolean("grounding", false);
         final boolean jsonMode = pendingJsonMode;
         pendingJsonMode = false;
+        aiBusy = true;
         setHeaderStatus("ভাবছে…", true);
         final TextView typing = addBubble("…", false);
         final BubbleRef typingRef = refFor(typing);
@@ -4828,6 +4829,7 @@ public class MainActivity extends Activity {
         headerModelId = "";
         refreshModelPill();
         if (calls.isEmpty()) {
+            aiBusy = false;
             setHeaderStatus(GeminiClient.displayName(modelUsed) + " উত্তর দিয়েছে", false);
             scrollChatToBottom();
             return;
@@ -5107,8 +5109,26 @@ public class MainActivity extends Activity {
         scrollChatToBottom();
     }
 
+    private boolean aiBusy;
     private BrowserTool browser() {
-        if (browserTool == null) browserTool = new BrowserTool(this);
+        if (browserTool == null) {
+            browserTool = new BrowserTool(this);
+            browserTool.setCloseListener(new BrowserTool.CloseListener() {
+                public void onBrowserClosedByUser() {
+                    // Closing/removing the browser stops AI browser work.
+                    chatGeneration++;
+                    if (aiBusy) {
+                        aiBusy = false;
+                        setHeaderStatus("Browser বন্ধ — AI থেমেছে", false);
+                        if (chatList != null)
+                            addBubble("🌐 Browser বন্ধ করা হয়েছে — AI-এর browser কাজ থেমে গেছে।", false);
+                        scrollChatToBottom();
+                    } else {
+                        setHeaderStatus("Browser বন্ধ হয়েছে", false);
+                    }
+                }
+            });
+        }
         return browserTool;
     }
 
@@ -5137,6 +5157,11 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         public void run() {
                             String st = result.optString("status", "");
+                            if ("closed_by_user".equals(st)) {
+                                aiBusy = false;
+                                setHeaderStatus("Browser বন্ধ — AI থেমেছে", false);
+                                return; // do not continue the agent loop
+                            }
                             if ("needs_user".equals(st)) {
                                 addBubble("🌐 তুমি নিজে browser-এ এই ধাপটা করো "
                                         + "(login / CAPTCHA / password), তারপর বলো।", false);
@@ -6049,6 +6074,7 @@ public class MainActivity extends Activity {
         // Leaving the app (or opening picker/dialog) stops listening.
         // Browser is deliberately NOT paused: music/video keep playing
         // in background (BrowserService foreground + keep-alive JS).
+        if (browserTool != null) browserTool.onAppPause();
         stopVoice();
         super.onPause();
     }

@@ -11,10 +11,14 @@ import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.media.MediaMetadata;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 
 /** Keeps browser media (YouTube/music) alive while minimized/background. */
 public class BrowserService extends Service {
     private PowerManager.WakeLock wakeLock;
+    private MediaSession mediaSession;
 
     public static void start(Context c) {
         try {
@@ -57,17 +61,29 @@ public class BrowserService extends Service {
             try { startForeground(7101, n); } catch (Exception ignored) {}
         }
         try {
+            if (mediaSession == null) {
+                mediaSession = new MediaSession(this, "ChatM Browser");
+                mediaSession.setMetadata(new MediaMetadata.Builder()
+                        .putString(MediaMetadata.METADATA_KEY_TITLE, "ChatM Browser")
+                        .build());
+            }
+            mediaSession.setPlaybackState(new PlaybackState.Builder()
+                    .setState(PlaybackState.STATE_PLAYING, 0, 1f).build());
+            mediaSession.setActive(true);
+        } catch (Exception ignored) {}
+        try {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
             if (pm != null && (wakeLock == null || !wakeLock.isHeld())) {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ChatM:browser");
                 wakeLock.setReferenceCounted(false);
-                wakeLock.acquire();
+                wakeLock.acquire(6L * 60 * 60 * 1000);
             }
         } catch (Exception ignored) {}
         return START_STICKY;
     }
 
     @Override public void onDestroy() {
+        try { if (mediaSession != null) { mediaSession.setActive(false); mediaSession.release(); } } catch (Exception ignored) {}
         try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Exception ignored) {}
         super.onDestroy();
     }

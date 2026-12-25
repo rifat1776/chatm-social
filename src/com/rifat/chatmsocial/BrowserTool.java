@@ -50,6 +50,38 @@ import org.json.JSONTokener;
 public class BrowserTool {
 
     public interface Callback { void done(JSONObject result); }
+    public interface CloseListener { void onBrowserClosedByUser(); }
+    private CloseListener closeListener;
+    private int generation; // bumped on close: stale AI callbacks die
+    private boolean browserOpen;
+    private final Runnable reattachTick = new Runnable() {
+        public void run() {
+            if (!browserOpen) return;
+            reattach();
+            handler.postDelayed(this, 1000);
+        }
+    };
+    public void setCloseListener(CloseListener l) { closeListener = l; }
+    /** setContentView() on screen change detaches the overlay and Chromium
+     *  pauses media in a detached WebView — put it back on top. */
+    public void reattach() {
+        if (overlay == null || !browserOpen) return;
+        try {
+            ViewGroup content = (ViewGroup) activity.findViewById(android.R.id.content);
+            if (content == null) return;
+            if (overlay.getParent() != content) {
+                if (overlay.getParent() instanceof ViewGroup)
+                    ((ViewGroup) overlay.getParent()).removeView(overlay);
+                content.addView(overlay, new ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+            overlay.setVisibility(View.VISIBLE);
+            overlay.bringToFront();
+            if (minimized && bubbleWrap != null) bubbleWrap.bringToFront();
+            for (WebView w : tabs) { w.onResume(); w.resumeTimers(); }
+        } catch (Exception ignored) {}
+    }
 
     private static final int BG = 0xFF120E2A;
     private static final int CARD = 0xFF262052;
@@ -82,6 +114,7 @@ public class BrowserTool {
     private boolean userControl; // false=Auto (AI), true=user manual
     private boolean fullscreen;
     private TextView bubble;
+    private FrameLayout bubbleWrap;
     private TextView closeZone;
     private boolean minimized;
     private int savedW, savedH, savedX, savedY;
@@ -106,34 +139,61 @@ public class BrowserTool {
     }
     public void minimize(){
         ensurePanel();
-        for(WebView w: tabs){ try{ w.evaluateJavascript(
-            "(function(){var vs=document.querySelectorAll('video,audio');window.__chatmWasPlaying=false;"
-            +"for(var i=0;i<vs.length;i++)if(!vs[i].paused&&!vs[i].ended)window.__chatmWasPlaying=true;return 'ok';})()",null);
-            }catch(Exception ignored){} }
+        browserOpen=true;
+        markPlaying();
         minimized=true;
-        // Do NOT set GONE/INVISIBLE: Chromium then pauses YouTube/music.
-        // Keep panel laid out at same size, only scaled+transparent.
+        // Keep panel full-size and (barely) visible: GONE/INVISIBLE/alpha-0/
+        // tiny-scale all make Chromium treat the page as hidden and pause
+        // YouTube/music. Alpha 0.01 + no touch interception keeps it alive
+        // and invisible in practice.
         panelWrap.setVisibility(View.VISIBLE);
-        panelWrap.setAlpha(0f);
-        panelWrap.setScaleX(0.01f); panelWrap.setScaleY(0.01f);
-        bubble.setVisibility(View.VISIBLE);
+        panelWrap.setAlpha(0.01f);
+        panelWrap.setScaleX(1f); panelWrap.setScaleY(1f);
+        panelWrap.setClickable(false);
+        if (bubbleWrap != null) bubbleWrap.setVisibility(View.VISIBLE);
         overlay.setVisibility(View.VISIBLE);
         overlay.bringToFront();
-        bubble.bringToFront();
+        if (bubbleWrap != null) bubbleWrap.bringToFront();
+        setBackground(true);
         setKeepAlive(true);
+        for (WebView w : tabs) { try { w.onResume(); w.resumeTimers(); } catch (Exception ignored) {} }
+        BrowserService.start(activity);
+        handler.removeCallbacks(reattachTick);
+        handler.postDelayed(reattachTick, 1000);
+    }
+    private void markPlaying(){
+        for(WebView w: tabs){ try{ w.evaluateJavascript(
+            "(function(){var vs=document.querySelectorAll('video,audio');"
+            +"for(var i=0;i<vs.length;i++)if(!vs[i].paused&&!vs[i].ended)window.__chatmWasPlaying=true;return 'ok';})()",null);
+            }catch(Exception ignored){} }
+    }
+    private void setBackground(boolean bg){
+        for(WebView w: tabs){ try{ w.evaluateJavascript(KEEP_ALIVE_JS,null);
+            w.evaluateJavascript("window.__chatmBackground="+(bg?"true":"false")
+                +";window.__chatmKeepAlive=true;'ok'",null);
+        }catch(Exception ignored){} }
+    }
+    public void onAppPause(){
+        // App backgrounded: same treatment as minimize — never pause media.
+        if (!browserOpen) return;
+        markPlaying(); setBackground(true); setKeepAlive(true);
+        for (WebView w : tabs) { try { w.onResume(); w.resumeTimers(); } catch (Exception ignored) {} }
         BrowserService.start(activity);
     }
     public void restore(){
         ensurePanel();
+        browserOpen=true;
         minimized=false;
-        bubble.setVisibility(View.GONE);
+        if (bubbleWrap != null) bubbleWrap.setVisibility(View.GONE);
         panelWrap.setVisibility(View.VISIBLE);
         panelWrap.setAlpha(1f);
         panelWrap.setScaleX(1f); panelWrap.setScaleY(1f);
+        panelWrap.setClickable(true);
         overlay.setVisibility(View.VISIBLE);
         overlay.bringToFront();
-        for(WebView w: tabs){ try{ w.evaluateJavascript("window.__chatmWasPlaying=false;'ok'",null); }catch(Exception ignored){} }
-        fitPage();
+        setBackground(false);
+        for(WebView w: tabs){ try{ w.onResume(); w.resumeTimers(); }catch(Exception ignored){} }
+        fitPageSoon();
     }
     /** Media keep-alive: page thinks it is visible; resume playing media. */
     private void setKeepAlive(boolean on){
@@ -144,48 +204,80 @@ public class BrowserTool {
         }
     }
     public void onAppResume(){
+        reattach();
         for(WebView w: tabs){ try{ w.onResume(); w.resumeTimers(); }catch(Exception ignored){} }
-        setKeepAlive(true);
+        if (browserOpen) setKeepAlive(true);
     }
-    /** Fit page to current window width (reflow like fullscreen, no crop). */
+    private final Runnable fitTick = new Runnable() {
+        public void run() { fitPage(); }
+    };
+    private void fitPageSoon() {
+        handler.removeCallbacks(fitTick);
+        handler.postDelayed(fitTick, 90);
+    }
+    /** Whole page fits the resized window like fullscreen, scaled — no crop.
+     *  Layout width stays the phone's fullscreen CSS width; initial-scale
+     *  shrinks it into the panel, so nothing is cut off on a phone. */
     private void fitPage(){
-        if(web==null) return;
-        try{ web.evaluateJavascript(FIT_JS, null); }catch(Exception ignored){}
+        if(web==null || desktopMode) return;
+        try{
+            float density = activity.getResources().getDisplayMetrics().density;
+            int screenCss = Math.max(320, Math.round(
+                activity.getResources().getDisplayMetrics().widthPixels / density));
+            int panelCss = web.getWidth() > 0
+                    ? Math.round(web.getWidth() / density) : screenCss;
+            float scale = Math.max(0.30f, Math.min(1f, (float) panelCss / screenCss));
+            String js = "(function(){try{"
+                +"var m=document.querySelector('meta[name=viewport]');"
+                +"if(!m){m=document.createElement('meta');m.name='viewport';"
+                +"(document.head||document.documentElement).appendChild(m);}"
+                +"m.setAttribute('content','width=" + screenCss
+                + ", initial-scale=" + String.format(java.util.Locale.US, "%.3f", scale)
+                + ", maximum-scale=5, user-scalable=yes');"
+                +"var st=document.getElementById('__chatm_fit');"
+                +"if(!st){st=document.createElement('style');st.id='__chatm_fit';"
+                +"(document.head||document.documentElement).appendChild(st);}"
+                +"st.textContent='html,body{max-width:100%!important;overflow-x:hidden!important}"
+                +"img,video,iframe{max-width:100%!important}"
+                +".html5-video-player,.html5-video-container,video{width:100%!important;height:auto!important}';"
+                +"window.dispatchEvent(new Event('resize'));"
+                +"}catch(e){}return 'ok';})()";
+            web.evaluateJavascript(js, null);
+        }catch(Exception ignored){}
     }
     private static final String KEEP_ALIVE_JS =
         "(function(){if(window.__chatmKA)return 'ok';window.__chatmKA=true;"
-        +"try{Object.defineProperty(document,'hidden',{get:function(){return false;}});"
-        +"Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';}});}catch(e){}"
+        +"try{Object.defineProperty(document,'hidden',{configurable:true,get:function(){return false;}});"
+        +"Object.defineProperty(document,'visibilityState',{configurable:true,get:function(){return 'visible';}});"
+        +"document.hasFocus=function(){return true;};}catch(e){}"
         +"document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);"
+        // Remember real playback; block site-initiated pauses while minimized/tabbed.
+        +"document.addEventListener('play',function(e){window.__chatmWasPlaying=true;},true);"
+        +"document.addEventListener('pause',function(e){"
+        +"if(window.__chatmKeepAlive&&window.__chatmBackground&&window.__chatmWasPlaying&&!window.__chatmAllowPause){"
+        +"var v=e.target;setTimeout(function(){try{var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}catch(x){}},60);}},true);"
+        +"try{var op=HTMLMediaElement.prototype.pause;"
+        +"HTMLMediaElement.prototype.pause=function(){"
+        +"if(window.__chatmKeepAlive&&window.__chatmBackground&&window.__chatmWasPlaying&&!window.__chatmAllowPause)return;"
+        +"return op.apply(this,arguments);};}catch(e){}"
         +"setInterval(function(){if(!window.__chatmKeepAlive||!window.__chatmWasPlaying)return;"
         +"var vs=document.querySelectorAll('video,audio');"
         +"for(var i=0;i<vs.length;i++){var v=vs[i];"
         +"if(v.paused&&!v.ended&&v.readyState>2&&v.currentTime>0){var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}}"
-        +"},1500);return 'ok';})()";
-    private static final String FIT_JS =
-        "(function(){try{"
-        +"var m=document.querySelector('meta[name=viewport]');"
-        +"if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}"
-        +"var c=(m.getAttribute('content')||'');"
-        +"if(!/width *= *device-width/i.test(c))"
-        +"m.setAttribute('content','width=device-width, initial-scale=1, maximum-scale=5, user-scalable=yes');"
-        +"var st=document.getElementById('__chatm_fit');"
-        +"if(!st){st=document.createElement('style');st.id='__chatm_fit';"
-        +"st.textContent='html,body{max-width:100%!important;overflow-x:hidden!important}"
-        +"img,video{max-width:100%!important}';"
-        +"(document.head||document.documentElement).appendChild(st);}"
-        +"window.dispatchEvent(new Event('resize'));"
-        +"}catch(e){}return 'ok';})()";
-
+        +"},900);return 'ok';})()";
     public void showPanel() {
         ensurePanel();
+        browserOpen=true;
         minimized=false;
-        if(bubble!=null) bubble.setVisibility(View.GONE);
+        if(bubbleWrap!=null) bubbleWrap.setVisibility(View.GONE);
         if(panelWrap!=null){ panelWrap.setVisibility(View.VISIBLE);
             panelWrap.setAlpha(1f); panelWrap.setScaleX(1f); panelWrap.setScaleY(1f); }
         BrowserService.start(activity);
-        overlay.setVisibility(View.VISIBLE);
-        overlay.bringToFront();
+        reattach();
+        handler.removeCallbacks(reattachTick);
+        handler.postDelayed(reattachTick, 1000);
+        setBackground(false);
+        fitPageSoon();
         if (web.getUrl() == null) {
             web.loadDataWithBaseURL(null,
                     "<html><body style='background:#120E2A;color:#F1EFFF;"
@@ -319,7 +411,7 @@ public class BrowserTool {
         ws.setJavaScriptCanOpenWindowsAutomatically(true);
         ws.setSupportMultipleWindows(false);
         ws.setTextZoom(100);
-        ws.setLoadWithOverviewMode(true);
+        ws.setLoadWithOverviewMode(false);
         ws.setUseWideViewPort(true);
         ws.setSupportZoom(true);
         ws.setBuiltInZoomControls(true);
@@ -328,6 +420,8 @@ public class BrowserTool {
         ws.setAllowContentAccess(false);
         ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         ws.setSaveFormData(false);
+        ws.setGeolocationEnabled(false);
+        web.setKeepScreenOn(true);
         if (Build.VERSION.SDK_INT >= 26) ws.setSafeBrowsingEnabled(true);
         if (Build.VERSION.SDK_INT >= 26)
             web.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
@@ -364,7 +458,7 @@ public class BrowserTool {
                 urlView.setText(url == null ? "" : url);
                 try{ v.evaluateJavascript(KEEP_ALIVE_JS,null);
                      v.evaluateJavascript("window.__chatmKeepAlive=true;'ok'",null);
-                     v.evaluateJavascript(FIT_JS,null); }catch(Exception ignored){}
+                     if(v==web) fitPageSoon(); }catch(Exception ignored){}
                 finishLoad();
             }
             public void onReceivedError(WebView v, WebResourceRequest req,
@@ -417,14 +511,32 @@ public class BrowserTool {
         bbg.setShape(GradientDrawable.OVAL); bbg.setColor(0xFF7C3AED);
         bbg.setStroke(dp(2), STROKE);
         bubble.setBackground(bbg);
-        bubble.setElevation(dp(14));
-        FrameLayout.LayoutParams blp=new FrameLayout.LayoutParams(dp(54),dp(54),
+        bubbleWrap = new FrameLayout(activity);
+        bubbleWrap.setElevation(dp(14));
+        FrameLayout.LayoutParams blp=new FrameLayout.LayoutParams(dp(62),dp(62),
                 Gravity.END|Gravity.CENTER_VERTICAL);
         blp.setMargins(dp(6),dp(6),dp(6),dp(6));
-        bubble.setLayoutParams(blp);
-        bubble.setVisibility(View.GONE);
-        makeBubbleDraggable(bubble);
-        overlay.addView(bubble);
+        bubbleWrap.setLayoutParams(blp);
+        bubble.setLayoutParams(new FrameLayout.LayoutParams(dp(54),dp(54),
+                Gravity.BOTTOM|Gravity.START));
+        bubbleWrap.addView(bubble);
+        TextView bubbleClose = label("✕", 12, Color.WHITE, true);
+        bubbleClose.setGravity(Gravity.CENTER);
+        GradientDrawable bcbg=new GradientDrawable();
+        bcbg.setShape(GradientDrawable.OVAL); bcbg.setColor(0xFFDC2626);
+        bcbg.setStroke(dp(1), 0xFFFFFFFF);
+        bubbleClose.setBackground(bcbg);
+        bubbleClose.setLayoutParams(new FrameLayout.LayoutParams(dp(22),dp(22),
+                Gravity.TOP|Gravity.END));
+        bubbleClose.setOnClickListener(new View.OnClickListener(){
+            public void onClick(View v){
+                closePanel();
+                Toast.makeText(activity,"Browser বন্ধ হয়েছে",Toast.LENGTH_SHORT).show();
+            }});
+        bubbleWrap.addView(bubbleClose);
+        bubbleWrap.setVisibility(View.GONE);
+        makeBubbleDraggable(bubbleWrap);
+        overlay.addView(bubbleWrap);
         closeZone = label("✕  Browser বন্ধ", 15, LIGHT, true);
         closeZone.setGravity(Gravity.CENTER);
         GradientDrawable czbg=new GradientDrawable();
@@ -446,11 +558,20 @@ public class BrowserTool {
         for(int i=0;i<tabs.size();i++){
             final int idx=i; WebView w=tabs.get(i);
             String t=w.getTitle(); if(t==null||t.isEmpty()) t="Tab "+(i+1);
-            if(t.length()>14) t=t.substring(0,14)+"…";
+            if(t.length()>12) t=t.substring(0,12)+"…";
+            LinearLayout chip=new LinearLayout(activity);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
             Button b=smallBtn((i==activeTab?"● ":"")+t);
             b.setOnClickListener(new View.OnClickListener(){public void onClick(View v){switchTab(idx);}});
-            b.setOnLongClickListener(new View.OnLongClickListener(){public boolean onLongClick(View v){closeTab(idx);return true;}});
-            tabBar.addView(b);
+            chip.addView(b);
+            Button x=smallBtn("✕");
+            x.setTextColor(0xFFFCA5A5);
+            x.setPadding(dp(7),dp(5),dp(7),dp(5));
+            x.setOnClickListener(new View.OnClickListener(){
+                public void onClick(View v){ closeTab(idx); }});
+            chip.addView(x);
+            tabBar.addView(chip);
         }
         Button add=smallBtn("＋ Tab");
         add.setOnClickListener(new View.OnClickListener(){public void onClick(View v){newTab(null);}});
@@ -471,7 +592,7 @@ public class BrowserTool {
         ws.setMediaPlaybackRequiresUserGesture(false); ws.setOffscreenPreRaster(true);
         ws.setJavaScriptCanOpenWindowsAutomatically(true); ws.setTextZoom(100);
         if (Build.VERSION.SDK_INT >= 26) ws.setSafeBrowsingEnabled(true);
-        ws.setLoadWithOverviewMode(true); ws.setUseWideViewPort(true);
+        ws.setLoadWithOverviewMode(false); ws.setUseWideViewPort(true);
         ws.setSupportZoom(true); ws.setBuiltInZoomControls(true); ws.setDisplayZoomControls(false);
         ws.setAllowFileAccess(false); ws.setAllowContentAccess(false);
         ws.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
@@ -495,7 +616,7 @@ public class BrowserTool {
                 refreshTabBar();
                 try{ v.evaluateJavascript(KEEP_ALIVE_JS,null);
                      v.evaluateJavascript("window.__chatmKeepAlive=true;'ok'",null);
-                     v.evaluateJavascript(FIT_JS,null); }catch(Exception ignored){}
+                     if(v==web) fitPageSoon(); }catch(Exception ignored){}
                 if(v==web){pageLoading=false; urlView.setText(url==null?"":url); finishLoad();} }
             public void onReceivedError(WebView v,WebResourceRequest req,WebResourceError err){ if(v==web&&req.isForMainFrame()){pageLoading=false; finishLoad();} }
             public void onReceivedSslError(WebView v,SslErrorHandler h,SslError e){ h.cancel(); if(v==web){pageLoading=false; finishLoad();} }
@@ -511,25 +632,38 @@ public class BrowserTool {
     }
     private void switchTab(int idx){
         if(idx<0||idx>=tabs.size()) return;
+        markPlaying();
         activeTab=idx; web=tabs.get(idx);
         for(WebView w: tabs){
             if(w.getParent()==null){
                 w.setLayoutParams(new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
                 webWrap.addView(w);
             }
-            // Background tabs stay VISIBLE (transparent) so media keeps playing.
+            // Background tabs stay VISIBLE (alpha 0.01) + background flag so
+            // music/video keeps playing; only the active tab is opaque.
             w.setVisibility(View.VISIBLE);
-            w.setAlpha(w==web?1f:0f);
+            w.setAlpha(w==web?1f:0.01f);
+            try{ w.onResume(); w.resumeTimers();
+                 w.evaluateJavascript(KEEP_ALIVE_JS,null);
+                 w.evaluateJavascript("window.__chatmKeepAlive=true;window.__chatmBackground="
+                     +(w==web && !minimized ? "false" : "true")+";'ok'",null);
+            }catch(Exception ignored){}
         }
         web.bringToFront();
-        fitPage();
+        fitPageSoon();
         if(urlView!=null) urlView.setText(web.getUrl()==null?"":web.getUrl());
         refreshTabBar();
     }
     private void closeTab(int idx){
         if(tabs.size()<=1){ closePanel(); return; }
-        WebView w=tabs.remove(idx); w.stopLoading(); w.destroy();
+        WebView w=tabs.remove(idx);
+        try{ w.evaluateJavascript("window.__chatmAllowPause=true;"
+            +"document.querySelectorAll('video,audio').forEach(function(v){v.pause();});'ok'",null);
+        }catch(Exception ignored){}
+        w.stopLoading(); w.loadUrl("about:blank"); w.destroy();
+        if (idx < activeTab) activeTab--;
         switchTab(Math.max(0,Math.min(activeTab,tabs.size()-1)));
+        Toast.makeText(activity,"Tab বন্ধ হয়েছে",Toast.LENGTH_SHORT).show();
     }
     private String desktopUA(){ return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"; }
     private void toggleDesktop(){
@@ -616,7 +750,7 @@ public class BrowserTool {
             if(fullBtn!=null) fullBtn.setText("⛶");
         }
         panelWrap.setLayoutParams(lp);
-        handler.postDelayed(new Runnable(){public void run(){fitPage();}},120);
+        fitPageSoon();
     }
     private void makeDraggable(View handle){
         handle.setOnTouchListener(new View.OnTouchListener(){
@@ -657,7 +791,7 @@ public class BrowserTool {
                     int sh=activity.getResources().getDisplayMetrics().heightPixels;
                     lp.width=Math.max(dp(220),Math.min(sw-lp.leftMargin,startW+(int)(e.getRawX()-dx)));
                     lp.height=Math.max(dp(240),Math.min(sh-lp.topMargin,startH+(int)(e.getRawY()-dy)));
-                    panelWrap.setLayoutParams(lp); fitPage(); return true;
+                    panelWrap.setLayoutParams(lp); fitPageSoon(); return true;
                 } else if(e.getAction()==MotionEvent.ACTION_UP
                         || e.getAction()==MotionEvent.ACTION_CANCEL){
                     fitPage(); return true;
@@ -705,16 +839,51 @@ public class BrowserTool {
                 return true;
             }});
     }
-    public void closePanel() {
+    public void closePanel() { closePanel(true); }
+    /** Close/remove browser. User close also stops AI browser work:
+     *  generation bump kills stale callbacks, pending load is answered
+     *  as closed, and MainActivity is told to stop its agent loop. */
+    public void closePanel(boolean byUser) {
+        generation++;
+        browserOpen=false;
         minimized=false;
-        if(panelWrap!=null){ panelWrap.setAlpha(1f); panelWrap.setScaleX(1f); panelWrap.setScaleY(1f); }
-        if (bubble != null) bubble.setVisibility(View.GONE);
+        fullscreen=false;
+        handler.removeCallbacks(reattachTick);
+        handler.removeCallbacks(fitTick);
+        if(panelWrap!=null){ panelWrap.setAlpha(1f); panelWrap.setScaleX(1f);
+            panelWrap.setScaleY(1f); panelWrap.setClickable(true); }
+        if (bubbleWrap != null) bubbleWrap.setVisibility(View.GONE);
         if (closeZone != null) closeZone.setVisibility(View.GONE);
         if (overlay != null) overlay.setVisibility(View.GONE);
-        setKeepAlive(false);
-        BrowserService.stop(activity);
-        if (web != null) { web.stopLoading(); web.loadUrl("about:blank"); }
+        // Stop media + loading in every tab, drop extra tabs, clear state.
+        for (int i = tabs.size() - 1; i >= 0; i--) {
+            WebView w = tabs.get(i);
+            try{ w.evaluateJavascript("window.__chatmAllowPause=true;"
+                +"window.__chatmKeepAlive=false;window.__chatmBackground=false;"
+                +"window.__chatmWasPlaying=false;"
+                +"document.querySelectorAll('video,audio').forEach(function(v){v.pause();});'ok'",null);
+            }catch(Exception ignored){}
+            try{ w.stopLoading(); w.loadUrl("about:blank"); }catch(Exception ignored){}
+            if (i > 0) { tabs.remove(i); try{ w.destroy(); }catch(Exception ignored){} }
+        }
+        if (!tabs.isEmpty()) { web = tabs.get(0); activeTab = 0; }
+        visited.clear();
         pageLoading = false;
+        userControl = false;
+        BrowserService.stop(activity);
+        Callback cb = pendingLoad;
+        pendingLoad = null;
+        loadToken++;
+        if (cb != null) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("status", "closed_by_user");
+                o.put("error", "User closed the browser. Stop browser work.");
+                cb.done(o);
+            } catch (Exception ignored) {}
+        }
+        refreshTabBar();
+        if (byUser && closeListener != null) closeListener.onBrowserClosedByUser();
     }
 
     private void finishLoad() {
@@ -762,7 +931,7 @@ public class BrowserTool {
         if (args == null) args = new JSONObject();
         try {
             if ("browser_close".equals(name)) {
-                closePanel();
+                closePanel(false);
                 JSONObject o = new JSONObject();
                 o.put("status", "success"); o.put("closed", true);
                 cb.done(o); return;
@@ -816,8 +985,10 @@ public class BrowserTool {
     }
 
     private void evalAction(String js, final Callback cb) {
+        final int gen = generation;
         web.evaluateJavascript(js, new ValueCallback<String>() {
             public void onReceiveValue(String value) {
+                if (gen != generation) return;
                 JSONObject r = parseJs(value);
                 if (r != null && r.optBoolean("needsUser", false)) {
                     setUserControl(true); statusView.setText("⚠️ তুমি নিজে করো — login / CAPTCHA / password");
@@ -861,9 +1032,11 @@ public class BrowserTool {
     }
 
     private void snapshot(final Callback cb) {
+        final int gen = generation;
         if (web == null) { cb.done(err("Browser খোলা নেই")); return; }
         web.evaluateJavascript(SNAPSHOT_JS, new ValueCallback<String>() {
             public void onReceiveValue(String value) {
+                if (gen != generation) return;
                 JSONObject r = parseJs(value);
                 if (r == null) {
                     r = new JSONObject();
