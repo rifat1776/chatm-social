@@ -198,6 +198,14 @@ public class MainActivity extends Activity {
             prefs.edit().putString("gemini_model", "auto")
                     .putBoolean("v12_migrated", true).apply();
         }
+        if (!prefs.getBoolean("v38_migrated", false)) {
+            // v3.8: AI runs via server, no API key in app. Forget saved key.
+            String saved = prefs.getString("gemini_model", "auto");
+            android.content.SharedPreferences.Editor ed = prefs.edit()
+                    .remove("gemini_key").putBoolean("v38_migrated", true);
+            if (!isKnownModel(saved)) ed.putString("gemini_model", "auto");
+            ed.apply();
+        }
         loadMcpToolsCache();
         PublishEngine.rescheduleAll(this);
         registerBackCallback();
@@ -790,14 +798,7 @@ public class MainActivity extends Activity {
         root.addView(settingsProfileCard());
         root.addView(sectionHeader("AI"));
         LinearLayout c = compactCard();
-        c.addView(text("Gemini API Configuration", 16, LIGHT_TEXT, true));
-        c.addView(compactLabel("Gemini API Key"));
-        final EditText keyInput = new EditText(this);
-        keyInput.setHint("AIza… / AQ.…");
-        keyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        keyInput.setText(prefs.getString("gemini_key", ""));
-        c.addView(compactInput(keyInput));
-
+        c.addView(text("AI", 16, LIGHT_TEXT, true));
         c.addView(compactLabel("Model"));
         final Spinner modelSpinner = styleSpinner(new Spinner(this), MODEL_LABELS);
         String savedModel = prefs.getString("gemini_model", "auto");
@@ -805,10 +806,6 @@ public class MainActivity extends Activity {
             if (MODEL_IDS[i].equals(savedModel)) modelSpinner.setSelection(i);
         }
         c.addView(modelSpinner);
-        final EditText customModel = new EditText(this);
-        customModel.setHint("Custom model (optional, overrides above)");
-        if (!isKnownModel(savedModel)) customModel.setText(savedModel);
-        c.addView(compactInput(customModel));
 
         c.addView(compactLabel("Thinking level"));
         final String[] thinkLevels = {"minimal", "low", "medium", "high", "xhigh"};
@@ -840,7 +837,7 @@ public class MainActivity extends Activity {
         Button save = compactButton(primaryButton("Save"));
         save.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                saveSettings(keyInput, modelSpinner, customModel, thinkSpinner,
+                saveSettings(modelSpinner, thinkSpinner,
                         thinkLevels, grounding, approval);
                 status.setText("✅ Save হয়েছে");
             }
@@ -854,19 +851,14 @@ public class MainActivity extends Activity {
         test.setLayoutParams(tLp);
         test.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                saveSettings(keyInput, modelSpinner, customModel, thinkSpinner,
+                saveSettings(modelSpinner, thinkSpinner,
                         thinkLevels, grounding, approval);
-                final String key = prefs.getString("gemini_key", "");
                 final String model = prefs.getString("gemini_model", "auto");
-                if (key == null || key.trim().isEmpty()) {
-                    status.setText("❌ ব্যর্থ");
-                    return;
-                }
                 status.setText("Testing…");
                 new Thread(new Runnable() {
                     public void run() {
                         try {
-                            GeminiClient client = new GeminiClient(key, model,
+                            GeminiClient client = new GeminiClient(model,
                                     prefs.getString("last_working_model", ""));
                             String reply = client.testConnection();
                             prefs.edit().putString("last_working_model",
@@ -1015,7 +1007,7 @@ public class MainActivity extends Activity {
         root.addView(privacyCard());
         root.addView(sectionHeader("About"));
         LinearLayout about = compactCard();
-        about.addView(text("ChatM Social  v3.7", 15, LIGHT_TEXT, true));
+        about.addView(text("ChatM Social  v3.8", 15, LIGHT_TEXT, true));
         about.addView(text(mcpConnected() ? "✅ Connect হয়েছে" : "○ Disconnect হয়েছে",
                 13, 0xFFB8B2D9, false));
         root.addView(about);
@@ -1027,13 +1019,11 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    private void saveSettings(EditText keyInput, Spinner modelSpinner, EditText customModel,
+    private void saveSettings(Spinner modelSpinner,
                               Spinner thinkSpinner, String[] thinkLevels,
                               Switch grounding, Switch approval) {
-        String model = customModel.getText().toString().trim();
-        if (model.isEmpty()) model = MODEL_IDS[modelSpinner.getSelectedItemPosition()];
+        String model = MODEL_IDS[modelSpinner.getSelectedItemPosition()];
         prefs.edit()
-                .putString("gemini_key", keyInput.getText().toString().trim())
                 .putString("gemini_model", model)
                 .putString("thinking", thinkLevels[thinkSpinner.getSelectedItemPosition()])
                 .putBoolean("grounding", grounding.isChecked())
@@ -1746,11 +1736,6 @@ public class MainActivity extends Activity {
 
     // ----- Gemini one-shot (caption / hashtag / reply) -----
     private void askGemini(final String prompt, final TextView status, final AiCallback cb) {
-        final String key = prefs.getString("gemini_key", "");
-        if (key == null || key.trim().isEmpty()) {
-            if (status != null) status.setText("Settings-এ Gemini API key দাও");
-            return;
-        }
         if (status != null) status.setText("AI লিখছে…");
         new Thread(new Runnable() {
             public void run() {
@@ -1760,7 +1745,7 @@ public class MainActivity extends Activity {
                     JSONArray parts = new JSONArray();
                     parts.put(new JSONObject().put("text", prompt));
                     turn.put("parts", parts); contents.put(turn);
-                    GeminiClient client = new GeminiClient(key,
+                    GeminiClient client = new GeminiClient(
                             prefs.getString("gemini_model", "auto"),
                             prefs.getString("last_working_model", ""));
                     client.streamChat(contents,
@@ -3516,7 +3501,7 @@ public class MainActivity extends Activity {
     private void showHelp() {
         new AlertDialog.Builder(this)
                 .setTitle("Help")
-                .setMessage("১. Settings-এ Gemini API key দাও।\n"
+                .setMessage("১. AI ready আছে, কোনো API key লাগবে না।\n"
                         + "২. MCP Connect করে channel যোগ করো।\n"
                         + "৩. Home থেকে platform chat, Calendar থেকে post schedule, "
                         + "Inbox-এ comment/message, Analytics-এ growth দেখো।")
@@ -3587,7 +3572,7 @@ public class MainActivity extends Activity {
     }
     private View privacyCard() {
         LinearLayout c = compactCard();
-        c.addView(text("API key ও token শুধু এই ফোনেই থাকে। Draft, inbox cache আর analytics history-ও ফোনেই save হয়।",
+        c.addView(text("AI server দিয়ে চলে, কোনো API key লাগে না। MCP token শুধু এই ফোনেই থাকে। Draft, inbox cache আর analytics history-ও ফোনেই save হয়।",
                 13, 0xFFD8D2F5, false));
         Button clear = compactButton(lightButton("Local data মুছে ফেলো", 0xFFFCA5A5));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -3846,7 +3831,7 @@ public class MainActivity extends Activity {
                     + (mcpConnected()
                         ? "\n\n🔌 MCP connected — আসল post/manage এখান থেকেই হবে।"
                         : "\n\n⚠️ MCP connect করা নেই — আসল post করতে Settings থেকে "
-                          + "MCP connect করো (Rizamo free)। Gemini API key-ও Settings-এ লাগবে।"),
+                          + "MCP connect করো (Rizamo free)।"),
                     false);
         }
     }
@@ -4150,12 +4135,6 @@ public class MainActivity extends Activity {
         }
         lastCardLinks.clear();
         lastCardTitles.clear();
-        final String key = prefs.getString("gemini_key", "");
-        if (key == null || key.trim().isEmpty()) {
-            addBubble(msg.isEmpty() ? "🖼️ (ছবি)" : msg, true);
-            addBubble("⚠️ Gemini API key দেওয়া নেই। Settings-এ গিয়ে API key দিয়ে Test Connection করো।", false);
-            return;
-        }
         addBubble(msg.isEmpty() ? "🖼️ (ছবি পাঠানো হয়েছে)" : msg, true, history().length());
         try {
             JSONObject userTurn = new JSONObject();
@@ -4180,7 +4159,6 @@ public class MainActivity extends Activity {
     }
 
     private void callGemini(final int depth) {
-        final String key = prefs.getString("gemini_key", "");
         final String model = prefs.getString("gemini_model", "auto");
         String savedThinking = prefs.getString("thinking", "low");
         final String thinking = "default".equals(savedThinking) ? "low" : savedThinking;
@@ -4208,7 +4186,7 @@ public class MainActivity extends Activity {
                                 ? Tools.mcpDeclarations(mcpToolsCache, grounding)
                                 : (grounding ? Tools.mcpDeclarations(null, true) : null);
                     }
-                    GeminiClient client = new GeminiClient(key, model,
+                    GeminiClient client = new GeminiClient(model,
                             prefs.getString("last_working_model", ""));
                     client.jsonMode = jsonMode;
                     final JSONArray contentsSnapshot = sanitizedSnapshot(historyFor(histKey));

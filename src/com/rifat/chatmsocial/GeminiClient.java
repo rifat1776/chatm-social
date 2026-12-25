@@ -10,22 +10,15 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
 import java.net.URL;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Gemini REST client with Smart Auto Router (v1.2).
- *
- * All current models work together: a request starts with the fastest /
- * last-working model and, on 503/429/500/overload/timeout, immediately
- * falls through to the next model until one answers. Per-model request
- * shaping: Helium / Gemini 4 dropped temperature/top_p/top_k (omitted),
- * thinkingLevel is clamped to what each model supports (minimal only on
- * Helium / Flash-Lite, xhigh only on Helium / Hydrogen).
- *
- * API key is sent via x-goog-api-key header and never logged.
+ * AI client via ChatM server (v3.8). No API key in the app: the server
+ * holds the Gemini keys and does model/key fallback (Auto chain).
+ * App sends {model, stream, request} with X-App-Token; streaming SSE and
+ * function-call parts (incl. thoughtSignature) pass through unchanged.
  */
 public class GeminiClient {
 
@@ -40,7 +33,7 @@ public class GeminiClient {
         void onError(String message, int httpCode);
     }
 
-    private static final String BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
+    private static final String SERVER_CHAT = "https://chatm-server.rifathossainraa17.workers.dev/chat";
 
     /** Auto chain: speed + reliability order (Dec 2026 lineup). */
     public static final String[] AUTO_CHAIN = {
@@ -52,21 +45,24 @@ public class GeminiClient {
             "gemini-3.1-flash-lite"
     };
 
-    private final String apiKey;
-    private final String selected;       // "auto", a model id, or custom id
+    private final String selected;       // "auto" or a model id
     private final String lastWorking;    // cached model that answered last time
     /** When true, request structured JSON output (responseMimeType + schema). */
     public boolean jsonMode = false;
     /** Model that actually answered the last successful call. */
     public String lastModelUsed = "";
 
-    public GeminiClient(String apiKey, String model) {
-        this(apiKey, model, "");
+    public GeminiClient(String model) {
+        this(model, "");
     }
 
-    public GeminiClient(String apiKey, String model, String lastWorking) {
-        this.apiKey = apiKey == null ? "" : apiKey.trim();
-        this.selected = (model == null || model.trim().isEmpty()) ? "auto" : model.trim();
+    public GeminiClient(String model, String lastWorking) {
+        String m = (model == null || model.trim().isEmpty()) ? "auto" : model.trim();
+        // Server allowlist only; unknown/custom ids fall back to Auto.
+        boolean known = "auto".equals(m) || "gemini-4-neon".equals(m)
+                || "gemini-4-carbon".equals(m);
+        for (String a : AUTO_CHAIN) if (a.equals(m)) known = true;
+        this.selected = known ? m : "auto";
         this.lastWorking = lastWorking == null ? "" : lastWorking.trim();
     }
 
@@ -138,11 +134,15 @@ public class GeminiClient {
         }
         if (tools != null && tools.length() > 0) req.put("tools", tools);
         JSONObject gen = new JSONObject();
-        // Helium / Gemini 4 dropped sampling params — sending them can 400.
-        if (!isNewGen(model)) gen.put("temperature", 0.7);
+        // No sampling params: Helium / Gemini 4 dropped them, and the
+        // server may fall back to any model in the chain.
         gen.put("maxOutputTokens", 4096);
         JSONObject think = new JSONObject();
-        think.put("thinkingLevel", clampThinking(model, thinkingLevel));
+        // Clamp to levels every chain model accepts (minimal/xhigh are not).
+        String lvl = clampThinking(model, thinkingLevel);
+        if ("minimal".equals(lvl)) lvl = "low";
+        if ("xhigh".equals(lvl)) lvl = "high";
+        think.put("thinkingLevel", lvl);
         gen.put("thinkingConfig", think);
         if (jsonMode) {
             gen.put("responseMimeType", "application/json");
@@ -308,19 +308,36 @@ public class GeminiClient {
         return out.length() == 0 ? contents : out;
     }
 
-    private HttpURLConnection open(String model, String method, boolean stream) throws Exception {
-        URL url = new URL(BASE + URLEncoder.encode(model, "UTF-8") + ":" + method
-                + (stream ? "?alt=sse" : ""));
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+    private HttpURLConnection open(boolean stream) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(SERVER_CHAT).openConnection();
         conn.setRequestMethod("POST");
         conn.setDoOutput(true);
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(stream ? 12000 : 20000); // stall >12s in stream -> next model
+        conn.setConnectTimeout(15000);
+        // Server does model/key fallback before first byte; allow time.
+        conn.setReadTimeout(90000);
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
         conn.setRequestProperty("Accept", stream ? "text/event-stream" : "application/json");
         conn.setRequestProperty("Connection", "keep-alive");
-        conn.setRequestProperty("x-goog-api-key", apiKey);
+        conn.setRequestProperty("X-App-Token", ServerToken.value());
         return conn;
+    }
+
+    private JSONObject serverBody(boolean stream, JSONArray contents,
+                                  String systemInstruction, JSONArray tools,
+                                  String thinkingLevel) throws Exception {
+        String shapeModel = "auto".equals(selected)
+                ? (lastWorking.isEmpty() ? AUTO_CHAIN[0] : lastWorking) : selected;
+        JSONObject body = new JSONObject();
+        body.put("model", selected);
+        body.put("stream", stream);
+        body.put("request", buildRequest(shapeModel, contents, systemInstruction,
+                tools, thinkingLevel));
+        return body;
+    }
+
+    private String predictedModel() {
+        if (!"auto".equals(selected)) return selected;
+        return lastWorking.isEmpty() ? AUTO_CHAIN[0] : lastWorking;
     }
 
     private static void writeBody(HttpURLConnection conn, JSONObject body) throws Exception {
@@ -331,53 +348,38 @@ public class GeminiClient {
         os.close();
     }
 
-    private static boolean isKeyError(int code, String body) {
-        String b = body == null ? "" : body;
-        return b.contains("API_KEY_INVALID") || b.contains("API key not valid")
-                || b.contains("API key expired");
-    }
-
-    /** Streaming chat with Auto fallback across models. Runs on caller's thread. */
+    /** Streaming chat via server (server does model/key fallback). */
     public void streamChat(JSONArray contents, String systemInstruction, JSONArray tools,
                            String thinkingLevel, Callback cb) {
-        List<String> chain = modelChain();
-        List<String> errors = new ArrayList<String>();
-        boolean sanitizedRetryDone = false;
-        long backoff = 600;
-        for (int idx = 0; idx < chain.size(); idx++) {
-            String model = chain.get(idx);
-            cb.onTryingModel(model, idx > 0);
-            if (idx > 0) {
-                cb.onStatus("⏳ " + displayName(chain.get(idx - 1))
-                        + " busy — " + displayName(model) + " দিয়ে try করছি…");
-                try { Thread.sleep(backoff); } catch (Exception ignored) {}
-                backoff = Math.min(1200, backoff * 2);
-            }
-            try {
-                streamOnce(model, contents, systemInstruction, tools, thinkingLevel, cb);
-                return; // success (onComplete already fired)
-            } catch (ModelFailure f) {
-                if (f.thoughtSignature && !sanitizedRetryDone) {
-                    // History lost a signature somewhere: drop tool exchanges
-                    // and retry the SAME model once — user never sees this.
-                    sanitizedRetryDone = true;
-                    contents = sanitizeContents(contents, true);
-                    try {
-                        streamOnce(model, contents, systemInstruction, tools,
-                                thinkingLevel, cb);
-                        return;
-                    } catch (ModelFailure f2) {
-                        errors.add(displayName(model) + ": " + f2.getMessage());
-                        if (f2.fatal) break;
-                        continue;
-                    }
+        cb.onTryingModel(predictedModel(), false);
+        try {
+            streamOnce(contents, systemInstruction, tools, thinkingLevel, cb);
+            return;
+        } catch (ModelFailure f) {
+            if (f.thoughtSignature) {
+                // History lost a signature: drop tool exchanges, retry once.
+                try {
+                    streamOnce(sanitizeContents(contents, true), systemInstruction,
+                            tools, thinkingLevel, cb);
+                    return;
+                } catch (ModelFailure f2) {
+                    cb.onError(f2.getMessage(), 503);
+                    return;
                 }
-                errors.add(displayName(model) + ": " + f.getMessage());
-                if (f.fatal) break;
             }
+            if (!f.fatal) {
+                // One retry for transient network/server hiccups.
+                try { Thread.sleep(800); } catch (Exception ignored) {}
+                try {
+                    streamOnce(contents, systemInstruction, tools, thinkingLevel, cb);
+                    return;
+                } catch (ModelFailure f2) {
+                    cb.onError(f2.getMessage(), 503);
+                    return;
+                }
+            }
+            cb.onError(f.getMessage(), 503);
         }
-        cb.onError("সব মডেলই এখন উত্তর দিতে পারল না 😔\n" + join(errors)
-                + "\nএকটু পরে আবার try করো, বা Settings-এ API key ঠিক আছে কিনা দেখো।", 503);
     }
 
     private static class ModelFailure extends Exception {
@@ -394,20 +396,25 @@ public class GeminiClient {
                 && (body.contains("thought_signature") || body.contains("thoughtSignature"));
     }
 
-    private void streamOnce(String model, JSONArray contents, String systemInstruction,
+    private void streamOnce(JSONArray contents, String systemInstruction,
                             JSONArray tools, String thinkingLevel, Callback cb)
             throws ModelFailure {
         HttpURLConnection conn = null;
         try {
-            JSONObject body = buildRequest(model, contents, systemInstruction, tools, thinkingLevel);
-            conn = open(model, "streamGenerateContent", true);
+            JSONObject body = serverBody(true, contents, systemInstruction, tools,
+                    thinkingLevel);
+            conn = open(true);
             writeBody(conn, body);
             int code = conn.getResponseCode();
             if (code != 200) {
                 String err = readAll(conn.getErrorStream());
-                throw new ModelFailure(describeError(code, err), isKeyError(code, err),
+                throw new ModelFailure(describeError(code, err),
+                        code == 400 || code == 401 || code == 403 || code == 429,
                         isThoughtSignatureError(code, err));
             }
+            String model = conn.getHeaderField("x-model-used");
+            if (model == null || model.isEmpty()) model = predictedModel();
+            cb.onTryingModel(model, false);
             StringBuilder full = new StringBuilder();
             List<JSONObject> calls = new ArrayList<JSONObject>();
             JSONArray rawParts = new JSONArray(); // verbatim parts for history
@@ -485,75 +492,59 @@ public class GeminiClient {
             throw f;
         } catch (SocketTimeoutException e) {
             if (conn != null) conn.disconnect();
-            throw new ModelFailure("সময় শেষ (12s-এর বেশি কোনো উত্তর আসেনি)", false);
+            throw new ModelFailure("সময় শেষ, server উত্তর দিল না", false);
         } catch (Exception e) {
             if (conn != null) conn.disconnect();
             throw new ModelFailure("Network সমস্যা: " + e.getMessage(), false);
         }
     }
 
-    /**
-     * Test via the Auto chain: tries models until one answers.
-     * Returns "ModelName (1234ms) — reply". Throws only if ALL fail,
-     * with every model's error summarized.
-     */
+    /** Test server connection (no key needed). Returns summary text. */
     public String testConnection() throws Exception {
-        List<String> chain = modelChain();
-        List<String> errors = new ArrayList<String>();
-        long backoff = 600;
-        for (int idx = 0; idx < chain.size(); idx++) {
-            String model = chain.get(idx);
-            if (idx > 0) {
-                try { Thread.sleep(backoff); } catch (Exception ignored) {}
-                backoff = Math.min(1200, backoff * 2);
+        long t0 = System.currentTimeMillis();
+        HttpURLConnection conn = null;
+        try {
+            JSONArray contents = new JSONArray();
+            JSONObject user = new JSONObject();
+            user.put("role", "user");
+            JSONArray parts = new JSONArray();
+            parts.put(new JSONObject().put("text", "Reply with exactly: OK"));
+            user.put("parts", parts);
+            contents.put(user);
+            JSONObject body = serverBody(false, contents, null, null, "low");
+            body.getJSONObject("request").getJSONObject("generationConfig")
+                    .put("maxOutputTokens", 256);
+            conn = open(false);
+            writeBody(conn, body);
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                throw new Exception(describeError(code, readAll(conn.getErrorStream())));
             }
-            long t0 = System.currentTimeMillis();
-            HttpURLConnection conn = null;
-            try {
-                JSONArray contents = new JSONArray();
-                JSONObject user = new JSONObject();
-                user.put("role", "user");
-                JSONArray parts = new JSONArray();
-                parts.put(new JSONObject().put("text", "Reply with exactly: OK"));
-                user.put("parts", parts);
-                contents.put(user);
-                JSONObject body = buildRequest(model, contents, null, null, "minimal");
-                body.getJSONObject("generationConfig").put("maxOutputTokens", 256);
-                conn = open(model, "generateContent", false);
-                writeBody(conn, body);
-                int code = conn.getResponseCode();
-                if (code != 200) {
-                    String err = readAll(conn.getErrorStream());
-                    errors.add(displayName(model) + ": " + describeError(code, err));
-                    if (isKeyError(code, err)) break;
-                    continue;
-                }
-                String resp = readAll(conn.getInputStream());
-                long ms = System.currentTimeMillis() - t0;
-                String reply = "OK";
-                JSONObject json = new JSONObject(resp);
-                JSONArray candidates = json.optJSONArray("candidates");
-                if (candidates != null && candidates.length() > 0) {
-                    JSONObject content = candidates.optJSONObject(0).optJSONObject("content");
-                    if (content != null) {
-                        JSONArray ps = content.optJSONArray("parts");
-                        if (ps != null) {
-                            for (int i = 0; i < ps.length(); i++) {
-                                String t = ps.optJSONObject(i).optString("text", "");
-                                if (!t.isEmpty()) { reply = t.trim(); break; }
-                            }
+            String model = conn.getHeaderField("x-model-used");
+            if (model == null || model.isEmpty()) model = predictedModel();
+            String resp = readAll(conn.getInputStream());
+            long ms = System.currentTimeMillis() - t0;
+            String reply = "OK";
+            JSONObject json = new JSONObject(resp);
+            JSONArray candidates = json.optJSONArray("candidates");
+            if (candidates != null && candidates.length() > 0) {
+                JSONObject content = candidates.optJSONObject(0).optJSONObject("content");
+                if (content != null) {
+                    JSONArray ps = content.optJSONArray("parts");
+                    if (ps != null) {
+                        for (int i = 0; i < ps.length(); i++) {
+                            String t = ps.optJSONObject(i).optString("text", "");
+                            if (!t.isEmpty()) { reply = t.trim(); break; }
                         }
                     }
                 }
-                lastModelUsed = model;
-                return displayName(model) + " মডেল উত্তর দিয়েছে, সময় লেগেছে " + ms + "ms (reply: " + reply + ")";
-            } catch (Exception e) {
-                if (conn != null) conn.disconnect();
-                errors.add(displayName(model) + ": " + e.getMessage());
             }
+            lastModelUsed = model;
+            return displayName(model) + " মডেল উত্তর দিয়েছে, সময় লেগেছে " + ms
+                    + "ms (reply: " + reply + ")";
+        } finally {
+            if (conn != null) conn.disconnect();
         }
-        throw new Exception("কোনো মডেলই উত্তর দিল না:\n" + join(errors)
-                + "\nAPI key ঠিক আছে কিনা আর internet আছে কিনা দেখো।");
     }
 
     private static String join(List<String> lines) {
@@ -568,17 +559,20 @@ public class GeminiClient {
     public static String describeError(int code, String body) {
         String detail = "";
         try {
-            JSONObject err = new JSONObject(body).optJSONObject("error");
-            if (err != null) detail = err.optString("message", "");
+            JSONObject root = new JSONObject(body);
+            Object err = root.opt("error");
+            if (err instanceof JSONObject) detail = ((JSONObject) err).optString("message", "");
+            else if (err != null) detail = String.valueOf(err);
         } catch (Exception ignored) {}
+        if (code == 429 && !detail.isEmpty()) return detail;
         String prefix;
         if (code == 400) prefix = "Request-এ সমস্যা (400)";
-        else if (code == 401 || code == 403) prefix = "API key / permission সমস্যা (" + code + ")";
-        else if (code == 404) prefix = "এই মডেল এই key-তে নেই (404)";
-        else if (code == 429) prefix = "Quota/rate limit শেষ (429)";
+        else if (code == 401 || code == 403) prefix = "Server connection-এ সমস্যা (" + code + ")";
+        else if (code == 404) prefix = "এই মডেল পাওয়া যাচ্ছে না (404)";
+        else if (code == 429) prefix = "আজকের limit শেষ (429)";
         else if (code == 500 || code == 502 || code == 503 || code == 504)
-            prefix = "Google server busy (" + code + ")";
-        else prefix = "API error (" + code + ")";
+            prefix = "Server busy (" + code + ")";
+        else prefix = "Server error (" + code + ")";
         return detail.isEmpty() ? prefix : prefix + ": " + detail;
     }
 

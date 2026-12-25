@@ -2,3 +2,4 @@ build/
 *.keystore
 *.apk
 *.muse-github-snapshot-sync.json
+src/com/rifat/chatmsocial/ServerToken.java
