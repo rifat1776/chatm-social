@@ -1719,15 +1719,11 @@ async function handleTelegramSetup(request, env, url) {
     allowed_updates: ["message", "callback_query"],
     drop_pending_updates: false,
   });
+  // Bot command শুধু দুটি: /start আর /admin help। বাকি সব কাজ
+  // নিচের button (New app project/Projects/Image/PDF/Chat) দিয়ে হবে।
   await tgCall(env, "setMyCommands", { commands: [
     { command: "start", description: "শুরু করুন" },
-    { command: "apk", description: "Chat করে APK বানান" },
-    { command: "image", description: "ছবি বানান" },
-    { command: "pdf", description: "PDF বানান" },
-    { command: "projects", description: "আমার project dashboard" },
-    { command: "newproject", description: "নতুন app project বানান" },
-    { command: "limit", description: "আজকের limit দেখুন" },
-    { command: "help", description: "সাহায্য" },
+    { command: "admin", description: "Admin help" },
   ] });
   await tgCall(env, "setMyDescription", {
     description: "Chat করে Android APK, ছবি আর PDF বানান। সাধারণ প্রশ্নের উত্তরও পাবেন।\n" +
@@ -1736,7 +1732,9 @@ async function handleTelegramSetup(request, env, url) {
     short_description: "Chat করে APK, ছবি, PDF বানান — Rifat API" });
   const me = await tgCall(env, "getMe", {});
   const info = await tgCall(env, "getWebhookInfo", {});
+  const cmds = await tgCall(env, "getMyCommands", {});
   return json(env, { ok: Boolean(hook && hook.ok),
+    commands: cmds && cmds.result ? cmds.result : null,
     bot: me && me.result ? "@" + me.result.username : null,
     webhookUrl: info && info.result ? info.result.url : null,
     pendingUpdates: info && info.result ? info.result.pending_update_count : null,
@@ -1756,7 +1754,9 @@ async function handleTelegramStatus(request, env) {
     channelBotStatus = cm && cm.result ? cm.result.status
       : ("error: " + ((cm && cm.description) || "unknown"));
   }
+  const cmds = await tgCall(env, "getMyCommands", {});
   return json(env, { ok: Boolean(me && me.ok), telegramConfigured: true,
+    commands: cmds && cmds.result ? cmds.result : null,
     channel: TG_CHANNEL, channelBotStatus,
     bot: me && me.result ? "@" + me.result.username : null,
     webhookUrl: info && info.result ? info.result.url : null,
@@ -1798,9 +1798,6 @@ async function geminiText(env, contents, system) {
 function tgIntent(text) {
   const t = String(text || "").trim();
   const low = t.toLowerCase();
-  if (/^\/(apk|app)\b/.test(low)) return "apk";
-  if (/^\/(image|img|photo)\b/.test(low)) return "image";
-  if (/^\/pdf\b/.test(low)) return "pdf";
   const make = /(বানাও|বানিয়ে|বানিয়ে|তৈরি করো|তৈরি করে|make|build|create|generate|banao|baniye|banaw|dao|দাও)/.test(low);
   if (!make) return "chat";
   if (/(apk|android app|অ্যাপ|এপ বান|app বান|app banao|app banaw|application)/.test(low)
@@ -1811,7 +1808,7 @@ function tgIntent(text) {
   return "chat";
 }
 function tgStripCommand(text) {
-  return String(text || "").replace(/^\/(apk|app|image|img|photo|pdf)(@\w+)?\s*/i, "").trim();
+  return String(text || "").trim();
 }
 function tgAppName(prompt) {
   const m = prompt.match(/(?:app name|নাম|name)\s*[:\-]\s*([A-Za-z0-9 ]{2,30})/i);
@@ -2369,6 +2366,12 @@ const TG_WELCOME = "আসসালামু আলাইকুম! আমি @a
   "Chat করেই বানাতে পারবেন:\n📱 Android APK — যেমন: একটা calculator app বানাও\n" +
   "🖼 ছবি — যেমন: গ্রামের সূর্যাস্তের ছবি বানাও\n📄 PDF — যেমন: বিজ্ঞান নিয়ে PDF বানাও\n\n" +
   "সাধারণ প্রশ্নও করতে পারবেন। কোনো login লাগবে না।\n\n➕ New app project: আলাদা project বানিয়ে তার ভেতরে app তৈরি/update করুন। 📁 Projects: dashboard।";
+const TG_ADMIN_HELP = "🛠 Admin help\n\n" +
+  "Bot-এ command শুধু দুটি:\n/start — শুরু করুন\n/admin help — এই সাহায্য\n\n" +
+  "বাকি সব নিচের button দিয়ে:\n➕ New app project — নতুন app project\n" +
+  "📁 Projects — project dashboard\n🖼 Image — ছবি বানান\n📄 PDF — PDF বানান\n💬 Chat — সাধারণ chat\n\n" +
+  "App বানাতে project খুলে লিখুন — যেমন: একটা calculator app বানাও\n" +
+  "Channel: @chatmsocial\nAdmin: @Riffjb\nDeveloper: Rifat Hossain, রংপুর জেলা, বাংলাদেশ।";
 
 async function handleTelegramWebhook(request, env, ctx, url) {
   if (!env.TELEGRAM_BOT_TOKEN)
@@ -2560,7 +2563,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     const userId = "telegram-" + msg.from.id;
     const text = String(msg.text || msg.caption || "").trim();
     // APK build চলছে: মাঝখানে message এলে কোনো reply নয়, চুপ থাকবে।
-    // তবে /start /help /cancel restart হিসেবে সবসময় উত্তর পাবে, আর
+    // তবে /start আর /admin help-এ build progress দেখাবে, আর
     // stuck flag (pending নেই/পুরোনো) নিজে থেকে পরিষ্কার হবে।
     const building = await tgBuildingState(env, userId);
     // Queue resume: নিজের codegen build-ই আবার চালানো হচ্ছে, building
@@ -2568,14 +2571,10 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     const resuming = building && job && job.buildId === building.buildId
       && building.rec.phase === "codegen";
     if (building && !resuming) {
-      if (/^\/(start|help)\b/i.test(text)) {
+      if (/^\/(start|admin|adminhelp)(@\w+)?\b/i.test(text)) {
         await tgSend(env, chatId, tgProgressText(building.rec.appName || "App",
           building.rec.lastPercent || 2, building.rec.lastStage || "Build চলছে"),
           tgKeyboard());
-      } else if (/^\/cancel\b/i.test(text) && env.RATE_LIMIT_KV) {
-        await env.RATE_LIMIT_KV.delete("tgbuilding:" + userId).catch(() => {});
-        await env.RATE_LIMIT_KV.delete("tgpending:" + building.buildId).catch(() => {});
-        await tgSend(env, chatId, "ঠিক আছে, build বাদ দেওয়া হলো।", tgKeyboard());
       }
       return;
     }
@@ -2593,35 +2592,20 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       await tgJoinPrompt(env, chatId);
       return;
     }
-    if (/^\/(start|help)\b/.test(low)) {
+    if (/^\/start(@\w+)?\b/.test(low)) {
       if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId).catch(() => {});
       await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
       return;
     }
-    if (/^\/(projects|dashboard)\b/.test(low)) {
-      await tgProjectDashboard(env, chatId, userId); return;
-    }
-    if (/^\/newproject\b/.test(low)) {
-      const nm = cleanText.replace(/^\/newproject(@\w+)?\s*/i, "").trim();
-      if (nm.length >= 2) { await tgCreateProject(env, chatId, userId, nm); }
-      else {
-        if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("tgmode:" + userId, "newproject", { expirationTtl: 600 });
-        await tgSend(env, chatId, "➕ নতুন project-এর নাম লিখুন — যেমন: Calculator App");
-      }
+    if (/^\/admin(@\w+)?(\s+help)?\s*$/.test(low)
+        || /^\/adminhelp(@\w+)?\s*$/.test(low)) {
+      await tgSend(env, chatId, TG_ADMIN_HELP, tgKeyboard());
       return;
     }
-    if (/^\/closeproject\b/.test(low)) {
-      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgactiveproject:" + userId);
-      await tgSend(env, chatId, "Project বন্ধ হলো। এখন সাধারণ bot mode।", tgKeyboard());
-      return;
-    }
-    if (/^\/limit\b/.test(low)) {
-      await tgSend(env, chatId, await tgLimitText(env, userId));
-      return;
-    }
-    if (/^\/cancel\b/.test(low)) {
-      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
-      await tgSend(env, chatId, "ঠিক আছে, বাদ দেওয়া হলো।");
+    if (cleanText.startsWith("/")) {
+      await tgSend(env, chatId,
+        "Bot-এ command শুধু দুটি: /start আর /admin help\nবাকি কাজ নিচের button দিয়ে করুন।",
+        tgKeyboard());
       return;
     }
     const buttonMode = TG_BUTTONS[low];

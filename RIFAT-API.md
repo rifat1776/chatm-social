@@ -56,7 +56,8 @@ Cloudflare chatm-server > Settings > Variables and secrets-এ secret যোগ:
 ## Telegram bot @apkinchatbot
 Webhook: `POST /telegram/webhook` (secret_token server-এ derived)।
 Setup/status (admin X-App-Token): `POST /telegram/setup`, `GET /telegram/status`।
-Bot-এ: chat, `/apk`, `/image`, `/pdf`, `/limit` — login ছাড়া, প্রতি user আলাদা
+Bot command শুধু দুটি: `/start` আর `/admin help`; বাকি কাজ button দিয়ে
+(New app project/Projects/Image/PDF/Chat) — login ছাড়া, প্রতি user আলাদা
 limit (chat 500, APK 3, ছবি 30, PDF 30; reset বিকেল 3টা) আর আলাদা memory/history।
 APK build percentage আসল GitHub Actions step অনুযায়ী stage-সহ
 ৫ সেকেন্ড পরপর message edit হয়ে বাড়ে, তৈরি হলে APK file bot-এই আসে।
