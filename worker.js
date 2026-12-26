@@ -43,7 +43,7 @@ const GEMINI_IMAGE_MODEL = "gemini-nano-banana-3";
 const CLOUDFLARE_MODEL_ID = "cloudflare"; // app model picker-এর id
 const LIVE_MODELS = ["gemini-4-live", "gemini-3.8-live", "gemini-live-1"];
 const LIVE_VOICES = new Set(["Aoede","Kore","Leda","Sulafat","Zephyr","Puck","Charon","Fenrir","Orus"]);
-const LIVE_WS = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+const LIVE_WS = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent";
 
 // ChatM Social-এর Auto router-এর সঙ্গে হুবহু একই chain (GeminiClient.AUTO_CHAIN)
 const AUTO_CHAIN = [
