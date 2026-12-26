@@ -120,7 +120,7 @@ export default {
         apkProgress: "github-actions-steps",
         apkProgressPollSeconds: 5,
         apkIsolatedPackage: true,
-        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true,
+        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, telegramUsersCount: true,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
@@ -197,6 +197,29 @@ export default {
     }
     if (url.pathname === "/telegram/status" && request.method === "GET") {
       return handleTelegramStatus(request, env);
+    }
+    if (url.pathname === "/telegram/users-count" && request.method === "GET") {
+      const authError = checkAppToken(request, env);
+      if (authError) return authError;
+      if (!env.RATE_LIMIT_KV) return json(env, { ok: false, error: "KV নেই" }, 503);
+      // শুধু সংখ্যা: কোনো user id/নাম/personal data ফেরত যাবে না।
+      const users = new Set();
+      const prefixes = ["tgchat-history:", "tgprojects:", "tgactiveproject:",
+        "tgmember:", "mem:telegram-"];
+      for (const prefix of prefixes) {
+        let cursor;
+        do {
+          const list = await env.RATE_LIMIT_KV.list(
+            { prefix, limit: 1000, cursor }).catch(() => null);
+          if (!list) break;
+          for (const k of list.keys) {
+            const m = k.name.match(/telegram-(\d+)/);
+            if (m) users.add(m[1]);
+          }
+          cursor = list.list_complete ? null : list.cursor;
+        } while (cursor);
+      }
+      return json(env, { ok: true, botUsers: users.size });
     }
     if (url.pathname === "/telegram/debug" && request.method === "GET") {
       return handleTelegramDebug(request, env);
