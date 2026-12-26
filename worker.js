@@ -120,7 +120,7 @@ export default {
         apkProgress: "github-actions-steps",
         apkProgressPollSeconds: 5,
         apkIsolatedPackage: true,
-        apkProfessionalUi: true,
+        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
@@ -959,15 +959,15 @@ function randomId(prefix){
 // older monolithic workflow step names are recognised.
 function apkStepWeight(name){
   const n=String(name||"").toLowerCase();
-  if(n.startsWith("set up job")) return 12;
-  if(n.startsWith("prepare build tools")) return 20;
-  if(n.includes("setup-java")||n.startsWith("set up java")||n.startsWith("setup java")) return 28;
-  if(n.startsWith("write app source")) return 30;
-  if(n.startsWith("compile resources")) return 42;
+  if(n.startsWith("set up job")) return 46;
+  if(n.startsWith("prepare build tools")) return 50;
+  if(n.includes("setup-java")||n.startsWith("set up java")||n.startsWith("setup java")) return 52;
+  if(n.startsWith("write app source")) return 54;
+  if(n.startsWith("compile resources")) return 60;
   if(n.startsWith("compile and sign")) return 88;
-  if(n.startsWith("compile java")) return 60;
-  if(n.startsWith("create dex")) return 72;
-  if(n.startsWith("package and align")) return 80;
+  if(n.startsWith("compile java")) return 70;
+  if(n.startsWith("create dex")) return 76;
+  if(n.startsWith("package and align")) return 82;
   if(n.startsWith("sign apk")) return 88;
   if(n.startsWith("publish apk")) return 96;
   if(n.startsWith("post ")) return 97;
@@ -1000,7 +1000,7 @@ async function ghApi(env,path){
   return r.json().catch(()=>null);
 }
 async function apkBuildProgress(env,repo,id,rec){
-  const out={status:"building",percent:5,stage:"GitHub-এ build শুরু হচ্ছে",
+  const out={status:"building",percent:40,stage:"Code তৈরি, GitHub build শুরু হচ্ছে",
     currentStep:null,completedSteps:0,totalSteps:0,steps:[],
     runId:rec&&rec.runId?rec.runId:null,runUrl:null,publishDone:false};
   if(!env.GITHUB_TOKEN){ out.stage="Build চলছে"; return out; }
@@ -1013,7 +1013,7 @@ async function apkBuildProgress(env,repo,id,rec){
         out.runId=run.id; out.runUrl=run.html_url||null;
         out.runStatus=run.status;
         if(run.status==="queued"||run.status==="waiting"||run.status==="requested"||run.status==="pending"){
-          out.status="queued"; out.percent=8; out.stage="GitHub queue-তে অপেক্ষা করছে";
+          out.status="queued"; out.percent=42; out.stage="GitHub queue-তে অপেক্ষা করছে";
           if(rec&&env.RATE_LIMIT_KV){ rec.runId=run.id;
             await env.RATE_LIMIT_KV.put("apkbuild:"+id,JSON.stringify(rec),{expirationTtl:604800}).catch(()=>{}); }
           return out;
@@ -1026,7 +1026,7 @@ async function apkBuildProgress(env,repo,id,rec){
     }
     const jd=await ghApi(env,`/repos/${repo}/actions/runs/${out.runId}/jobs?per_page=10`);
     const job=((jd&&jd.jobs)||[])[0];
-    if(!job){ out.percent=10; out.stage="GitHub build শুরু হচ্ছে"; return out; }
+    if(!job){ out.percent=44; out.stage="GitHub build শুরু হচ্ছে"; return out; }
     out.runUrl=job.html_url||out.runUrl;
     const steps=(job.steps||[]).slice().sort((a,b)=>(a.number||0)-(b.number||0));
     out.steps=steps.map(s=>({name:s.name,status:s.status,conclusion:s.conclusion||null}));
@@ -1047,7 +1047,7 @@ async function apkBuildProgress(env,repo,id,rec){
     if(job.status==="completed"&&job.conclusion==="success") out.publishDone=true;
     if(failed||(job.status==="completed"&&job.conclusion&&job.conclusion!=="success")){
       out.status="failed";
-      out.percent=Math.max(5,weight);
+      out.percent=Math.max(40,weight);
       out.currentStep=failed?failed.name:null;
       out.stage="ব্যর্থ ধাপ: "+(failed?failed.name:"build");
       // আসল compile error (log থেকে, শুধু master auth-এ status-এ যাবে)
@@ -1071,14 +1071,14 @@ async function apkBuildProgress(env,repo,id,rec){
       return out;
     }
     if(job.status==="queued"||job.status==="waiting"||job.status==="pending"){
-      out.status="queued"; out.percent=Math.max(8,weight);
+      out.status="queued"; out.percent=Math.max(42,weight);
       out.stage="GitHub queue-তে অপেক্ষা করছে"; return out;
     }
     if(job.status==="completed"&&job.conclusion==="success"){
       out.percent=98; out.stage="APK তৈরি, download যাচাই হচ্ছে"; return out;
     }
     out.status="building";
-    out.percent=Math.max(10,weight);
+    out.percent=Math.max(44,weight);
     out.currentStep=current?current.name:null;
     out.stage=current?apkStageText(current.name):"Build চলছে";
     return out;
@@ -1207,7 +1207,7 @@ async function handleBotApi(request,env,ctx,url){
       prevRec=await env.RATE_LIMIT_KV.get("apkbuild:"+buildId,"json").catch(()=>null);
     if(prevRec&&prevRec.dispatched){
       const base0=new URL(request.url).origin;
-      return json(env,{ok:true,buildId,status:"queued",percent:8,appName:prevRec.appName,
+      return json(env,{ok:true,buildId,status:"queued",percent:40,appName:prevRec.appName,
         packageName:prevRec.packageName,versionCode:prevRec.versionCode,
         versionName:prevRec.versionName,isolated:prevRec.isolated!==false,
         stage:"GitHub queue-তে পাঠানো হয়েছে",resumed:true,
@@ -1224,7 +1224,7 @@ async function handleBotApi(request,env,ctx,url){
       +"release-quality app like a top Play Store app, in ONE complete MainActivity.java file. "
       +"Plain Java, package "+pkg+", extends android.app.Activity, NO AndroidX, NO external "
       +"libraries, NO internet use, build all UI in code. Reply ONLY Java code, no markdown "
-      +"fences, max 380 lines. App name: "+appName+".\n"
+      +"fences, 350-650 lines of complete code (never a tiny stub). App name: "+appName+".\n"
       +"DESIGN (mandatory): modern design system in code - harmonious color palette chosen for "
       +"this app type (primary, accent, background, surface, text colors as constants), "
       +"gradient header with app title and subtitle, rounded cards (GradientDrawable corner "
@@ -1259,6 +1259,20 @@ async function handleBotApi(request,env,ctx,url){
       +"nicely, confirm destructive actions. UI language matches the user request language. "
       +"If the request is vague, build the most useful complete version of that app type "
       +"with sensible sample-free starting state.\n"
+      +"QUALITY BAR (mandatory, judged like a Play Store release): plan the full "
+      +"feature set first, then code it. At least 3 meaningful sections or a "
+      +"bottom tab bar when the app type has multiple jobs; helper methods for "
+      +"dp(), rounded drawables, buttons, cards and section titles so styling is "
+      +"consistent; smooth pressed states; numbers formatted with commas/decimals "
+      +"trimmed; dates/times human-readable; search/filter/sort where a list can "
+      +"grow; edit AND delete where items are created; settings or theme toggle "
+      +"where it fits; onboarding hint on first launch only. Calculator-type apps: "
+      +"large right-aligned expression + live result display, equal-size button "
+      +"grid, distinct operator keys, accent equals key, AC, backspace, percent, "
+      +"+/-, decimal, chained operations, division-by-zero handled, history list "
+      +"saved in SharedPreferences and tap-to-reuse. Notes/todo/expense-type apps: "
+      +"add/edit/delete/search, totals or counts, persistence. Never a single "
+      +"screen with a few default buttons and a label - that is a failed build.\n"
       +"COMPILE SAFETY (mandatory, code is compiled with javac against android.jar only): "
       +"imports only from android.* and java.*; NEVER reference R.*, findViewById, "
       +"AndroidX, Material, Kotlin, or any external class; every class you use must be "
@@ -1276,28 +1290,83 @@ async function handleBotApi(request,env,ctx,url){
     // Fast model আগে: Hydrogen আগে দিলে 2%-এ আটকে webhook/cron timeout
     // হয়ে যেত। Flash-Lite সাধারণত কয়েক সেকেন্ডে code দেয়।
     const longCodegen=Boolean(body.longCodegen&&auth.admin);
+    const keys=geminiKeys(env);
     if(longCodegen){
-      // Queue consumer/cron-এ waitUntil 30s সীমা নেই: বেশি সময় দেওয়া যায়।
-      for(const key of geminiKeys(env).slice(0,2)) codeAttempts.push(["gemini-3.5-flash-lite",key,25000]);
-      if(geminiKeys(env)[0]) codeAttempts.push(["gemini-4-hydrogen",geminiKeys(env)[0],40000]);
+      // Queue consumer-এ 30s waitUntil সীমা নেই, তাই QUALITY আগে:
+      // strong model (Hydrogen/Helium, medium thinking) প্রথমে, weak
+      // Flash-Lite শুধু শেষ fallback। আগে Flash-Lite আগে থাকায় app
+      // দুর্বল হতো। আলাদা project-এর key ব্যবহার (quota আলাদা)।
+      if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],60000,"medium"]);
+      if(keys[2]) codeAttempts.push(["gemini-helium",keys[2],60000,"medium"]);
+      if(keys[3]) codeAttempts.push(["gemini-3.8-flash",keys[3],45000,"low"]);
+      if(keys[4]) codeAttempts.push(["gemini-3.5-flash-lite",keys[4],30000,"low"]);
     }else{
-      for(const key of geminiKeys(env).slice(0,2)) codeAttempts.push(["gemini-3.5-flash-lite",key,12000]);
-      if(geminiKeys(env)[0]) codeAttempts.push(["gemini-4-hydrogen",geminiKeys(env)[0],12000]);
+      if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],14000,"low"]);
+      for(const key of keys.slice(2,4)) codeAttempts.push(["gemini-3.5-flash-lite",key,10000,"low"]);
     }
-    const codeDeadline=Date.now()+(longCodegen?100000:24000);
-    for(const [model,key,timeoutMs] of codeAttempts){
+    const codeDeadline=Date.now()+(longCodegen?175000:24000);
+    // Quality gate: ছোট/stub code গ্রহণ নয়; দুর্বল হলে পরের strong
+    // model আবার লিখবে, সেরাটা fallback হিসেবে থাকবে।
+    const qualityScore=(t)=>{
+      let sc=0; const lines=t.split("\n").length;
+      if(lines>=350)sc+=3; else if(lines>=250)sc+=2; else if(lines>=170)sc+=1;
+      if(/GradientDrawable/.test(t))sc+=2;
+      if(/SharedPreferences/.test(t))sc+=1;
+      if(/contentDescription|setContentDescription/.test(t))sc+=1;
+      if(/(PRIMARY|ACCENT|BACKGROUND|SURFACE)/.test(t))sc+=1;
+      if(/ScrollView|ListView|RecyclerView|GridLayout|TableLayout/.test(t))sc+=1;
+      if((t.match(/setOnClickListener/g)||[]).length>=4)sc+=1;
+      if(/Toast|Snackbar|AlertDialog/.test(t))sc+=1;
+      return sc; // >=7 professional
+    };
+    let bestSource="",bestScore=-1,codeModel="";
+    for(const [model,key,timeoutMs,think] of codeAttempts){
       if(Date.now()>codeDeadline) break;
       try{
+        // Streaming: code যত line লেখা হয়, percentage ততই আসলভাবে বাড়ে
+        // (2%-এ আটকে থেকে হঠাৎ jump নয়)। 5% শুরু -> 38% code শেষ।
         const up=await callGemini(key,model,{contents:[{role:"user",parts:[{text:sys+"\n\nApp request: "+prompt}]}],
-          generationConfig:{maxOutputTokens:12288,thinkingConfig:{thinkingLevel:"low"}}},false,timeoutMs);
-        if(!up.ok) continue;
-        const data=await up.json().catch(()=>null);
-        const text=(data?.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("").trim();
+          generationConfig:{maxOutputTokens:16384,thinkingConfig:{thinkingLevel:think}}},true,timeoutMs);
+        if(!up.ok||!up.body) continue;
+        let raw="",lastEdit=0,lastPct=0;
+        const reader=up.body.getReader(); const dec=new TextDecoder(); let buf="";
+        for(;;){
+          const {done,value}=await reader.read(); if(done) break;
+          buf+=dec.decode(value,{stream:true});
+          const lines=buf.split("\n"); buf=lines.pop()||"";
+          for(const ln of lines){
+            const t=ln.trim(); if(!t.startsWith("data:")) continue;
+            try{ const d=JSON.parse(t.slice(5));
+              raw+=(d?.candidates?.[0]?.content?.parts||[]).map(x=>x.text||"").join("");
+            }catch{}
+          }
+          const pct=Math.min(38,5+Math.floor(raw.length/500));
+          if(reqBuildId&&env.RATE_LIMIT_KV&&pct>=lastPct+2&&Date.now()-lastEdit>2500){
+            lastPct=pct; lastEdit=Date.now();
+            const lineCount=raw.split("\n").length;
+            const stage="App code বানাচ্ছি ("+lineCount+" line লেখা হয়েছে)";
+            const pend=await env.RATE_LIMIT_KV.get("tgpending:"+reqBuildId,"json").catch(()=>null);
+            if(pend&&pend.phase==="codegen"){
+              pend.lastPercent=Math.max(pend.lastPercent||2,pct); pend.lastStage=stage;
+              await env.RATE_LIMIT_KV.put("tgpending:"+reqBuildId,JSON.stringify(pend),{expirationTtl:3600}).catch(()=>{});
+              if(pend.chatId&&pend.messageId&&env.TELEGRAM_BOT_TOKEN)
+                await tgCall(env,"editMessageText",{chat_id:pend.chatId,message_id:pend.messageId,
+                  text:tgProgressText(pend.appName||appName,pend.lastPercent,stage)}).catch(()=>{});
+            }
+          }
+        }
+        const text=raw.trim().replace(/^```(?:java)?/m,"").replace(/```$/m,"").trim();
         if(text.includes("class MainActivity")
           &&!/TODO|lorem ipsum|placeholder|androidx|findViewById|\bR\.(id|layout|drawable|string)\b/i.test(text)
-          && (text.match(/\{/g)||[]).length===(text.match(/\}/g)||[]).length){ source=text; break; }
+          && (text.match(/\{/g)||[]).length===(text.match(/\}/g)||[]).length){
+          const sc=qualityScore(text);
+          if(sc>bestScore){bestScore=sc;bestSource=text;codeModel=model;}
+          if(sc>=7){ source=text; break; }
+          // দুর্বল code: strong model দিয়ে আবার; সময় শেষ হলে সেরাটাই যাবে।
+        }
       }catch{}
     }
+    if(!source) source=bestSource;
     source=source.replace(/^```(?:java)?/m,"").replace(/```$/m,"").trim();
     if(!source.includes("class MainActivity")||source.length>60000)
       return json(env,{ok:false,error:"App code বানানো গেল না, আবার try করুন"},502);
@@ -1341,7 +1410,7 @@ async function handleBotApi(request,env,ctx,url){
     const rec={...rec0,isolated,dispatched:true};
     if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkbuild:"+buildId,JSON.stringify(rec),{expirationTtl:604800});
     const base=new URL(request.url).origin;
-    return json(env,{ok:true,buildId,status:"queued",percent:8,appName,packageName:pkg,versionCode:identity.versionCode,versionName:identity.versionName,isolated,
+    return json(env,{ok:true,buildId,status:"queued",percent:40,appName,packageName:pkg,versionCode:identity.versionCode,versionName:identity.versionName,isolated,
       stage:"GitHub queue-তে পাঠানো হয়েছে",
       statusUrl:base+"/v1/apk/status?id="+buildId,
       downloadUrl:base+"/v1/apk/download?id="+buildId,
@@ -1762,7 +1831,7 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
   const messageId = sent && sent.result ? sent.result.message_id : null;
   const rec = { buildId: data.buildId, chatId, messageId, userId, appName, phase: "dispatched",
     prompt: String(prompt || "").slice(0, 500),
-    created: Date.now(), lastPercent: data.percent || 8,
+    created: Date.now(), lastPercent: data.percent || 40,
     lastStage: data.stage || "GitHub queue-তে পাঠানো হয়েছে" };
   if (messageId) await tgCall(env, "editMessageText", {
     chat_id: chatId, message_id: messageId,
@@ -1795,7 +1864,15 @@ async function tgCheckOne(env, origin, rec) {
   }
   if (rec.phase === "codegen") {
     const started = rec.codegenStarted || rec.created || 0;
-    if (Date.now() - started < 75000) return false; // code-gen চলছে
+    if (Date.now() - started < 200000) {
+      // Streaming codegen-এর আসল percent/stage message-এ দেখাও।
+      if (rec.messageId && rec.lastPercent)
+        await tgCall(env, "editMessageText", { chat_id: rec.chatId,
+          message_id: rec.messageId,
+          text: tgProgressText(rec.appName, rec.lastPercent,
+            rec.lastStage || "App code বানাচ্ছি") }).catch(() => {});
+      return false;
+    } // strong-model code-gen চলছে (175s পর্যন্ত)
     // Code-gen আটকে গেছে (waitUntil cancel): queue-তে resume job বসাও,
     // পরের cron সেটা একই buildId/message-এ আবার চালাবে। 3 বার ব্যর্থ
     // হলে তবেই user-কে fail জানানো হবে — নীরবে হারিয়ে যাবে না।
@@ -1872,10 +1949,10 @@ async function tgCheckOne(env, origin, rec) {
       .catch(() => {});
     const { data: rd } = await tgInternalApi(env, origin, "/v1/apk/build",
       "POST", rec.userId, { prompt: retryPrompt, appName: rec.appName,
-        userId: rec.userId, buildId: rec.buildId + "r", freeRetry: true });
+        userId: rec.userId, buildId: rec.buildId + "r", freeRetry: true, longCodegen: true });
     if (rd && rd.ok && env.RATE_LIMIT_KV) {
       const nrec = { ...rec, buildId: rd.buildId, retried: true,
-        created: Date.now(), lastPercent: rd.percent || 8,
+        created: Date.now(), lastPercent: rd.percent || 40,
         lastStage: rd.stage || "আবার build চলছে" };
       await env.RATE_LIMIT_KV.put("tgpending:" + rd.buildId,
         JSON.stringify(nrec), { expirationTtl: 3600 });
@@ -1894,7 +1971,7 @@ async function tgCheckOne(env, origin, rec) {
       await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId); }
     return true;
   }
-  const percent = Math.max(rec.lastPercent || 2, data.percent || 5);
+  const percent = Math.max(rec.lastPercent || 2, data.percent || 40);
   const stage = data.stage || rec.lastStage || "Build চলছে";
   if (rec.messageId && (percent !== rec.lastPercent || stage !== rec.lastStage)) {
     await tgCall(env, "editMessageText", { chat_id: rec.chatId,
