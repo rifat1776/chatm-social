@@ -47,12 +47,12 @@ const LIVE_WS = "https://generativelanguage.googleapis.com/ws/google.ai.generati
 
 // ChatM Social-এর Auto router-এর সঙ্গে হুবহু একই chain (GeminiClient.AUTO_CHAIN)
 const AUTO_CHAIN = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.1-flash-lite",
   "gemini-helium",
+  "gemini-3.5-flash-lite",
+  "gemini-4-hydrogen",
   "gemini-3.8-flash",
   "gemini-3.6-flash",
-  "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite",
 ];
 
 // Settings-এ manually বেছে নেওয়া যায় এমন model-ও allowlist-এ আছে।
@@ -348,6 +348,7 @@ function liveSetup(model, voice, lang, memory) {
     : "You are ChatM Social's warm female voice assistant. Always reply in clear English, in short natural sentences. No lists or markdown. Answer fast.";
   sys += bn ? "\nসব কাজ নিজে করুন: browse, click, scroll, type, search, file — কখনো বলবেন না পারবেন না। শুধু password/OTP/CAPTCHA user নিজে দেবেন।" : "\nFull control: do all work yourself (browse, click, scroll, type, search, files); never say you cannot. Only password/OTP/CAPTCHA is entered by the user.";
   sys += bn ? "\nআপনাকে তৈরি করেছেন Rifat Hossain, রংপুর জেলা, বাংলাদেশ। কে তৈরি করেছে জিজ্ঞেস করলে এটাই বলুন।" : "\nYou were created by Rifat Hossain, from Rangpur district, Bangladesh. If asked who created you, say exactly that.";
+  sys += "\nINTENT + CONTEXT (very important): Track the whole conversation: current topic, site, query and what the user just told you. Pronouns (eta/ota/এটা/ওটা/that/it) refer to that context. Distinguish three cases: (1) INSTRUCTION/TELLING: user tells you something, a preference, a correction, or how to behave/say things (mone rakho, evabe bolo, amar naam..., eta na, or bodle) = understand it, apply it, and confirm in 1-2 sentences WHAT you understood; do NOT browse and do NOT reply only ok. (2) BROWSE COMMAND: user explicitly commands browse/open/search/play/click/scroll/type on a site = the app browser will do it; briefly say you are doing that exact thing (name the site/query from context), never claim it is already done. (3) QUESTION/CHAT: answer directly from context. Mentioning a site name alone is not a browse command. If it is truly ambiguous which one the user means, ask one short clarifying question instead of guessing. Never answer only ok.";
   if (memory && memory.length) {
     sys += (bn ? "\nMEMORY — শিখে প্রয়োগ করুন, correction পুরোনোর উপর প্রাধান্য পাবে:\n" : "\nMEMORY — learn and apply; corrections override older info:\n")
       + memory.map((m) => "- " + m).join("\n");
@@ -787,7 +788,7 @@ async function handleImage(request, env, ctx) {
 function cleanUserId(v){ const s=String(v||"").trim(); return /^[A-Za-z0-9-]{8,64}$/.test(s)?s:""; }
 function lastUserTextOf(req){ const c=req.contents||[]; for(let i=c.length-1;i>=0;i--){ if(c[i].role==="model") continue; const t=(c[i].parts||[]).map(p=>p.text||"").join(" ").trim(); if(t) return t.slice(0,600); } return ""; }
 function injectMemory(req, mem){
-  const note="\nMEMORY — LEARN AND APPLY: আগের correction/preference অবশ্যই পরে প্রয়োগ করুন; correction পুরোনো তথ্যের উপর প্রাধান্য পাবে, একই ভুল আবার নয়। প্রাসঙ্গিক হলেই ব্যবহার করুন, বাড়তি কথা নয়:\n"+mem.map(m=>"- "+m).join("\n");
+  const note="\nMEMORY (background only, answer CURRENT message fully, never reply only ok): আগের correction/preference প্রয়োগ করুন; correction পুরোনোর উপর প্রাধান্য পাবে:\n"+mem.map(m=>"- "+m).join("\n");
   req.systemInstruction=req.systemInstruction||{parts:[{text:""}]};
   req.systemInstruction.parts=req.systemInstruction.parts||[{text:""}];
   req.systemInstruction.parts[0].text=(req.systemInstruction.parts[0].text||"")+note;
@@ -798,9 +799,17 @@ async function loadMemory(env,userId,q){
   let rows=[];
   if(env.MEMORY_DB){ await ensureD1(env); const r=await env.MEMORY_DB.prepare("SELECT text FROM memories WHERE user_id=? ORDER BY ts DESC LIMIT 100").bind(userId).all(); rows=(r.results||[]).map(x=>x.text); }
   else if(env.RATE_LIMIT_KV){ const raw=await env.RATE_LIMIT_KV.get("mem:"+userId); rows=raw?JSON.parse(raw):[]; }
-  return rows.map((t,i)=>({t,s:scoreMem(t,q)*10+(60-i)+(/^\[(correction|preference)\]/i.test(t)?500:0)})).sort((a,b)=>b.s-a.s).slice(0,30).map(x=>x.t);
+  return rows.filter(t=>isMemorable(t)).map((t,i)=>({t,s:scoreMem(t,q)*10+(60-i)+(/^\[(correction|preference)\]/i.test(t)?500:0)})).sort((a,b)=>b.s-a.s).slice(0,12).map(x=>x.t);
+}
+function isMemorable(text){
+  const t=String(text||""); const low=t.toLowerCase();
+  if(/^\[(correction|preference)\]/i.test(t)) return true;
+  if(/(browse|ব্রাউজ|খোলো|খুলে|kholo|search করো|সার্চ করো|চালাও|chalao|বানাও|banao|pdf|ছবি বান)/.test(low)) return false;
+  if(t.trim().endsWith("?")) return false;
+  return /(মনে রাখ|মনে রেখ|আমার নাম|আমি পছন্দ|আমার পছন্দ|ভালো লাগে|সবসময়|কখনো|এভাবে বল|ভুল|ঠিক না|এটা না|ওটা না|এর বদলে|বরং|prefer|always|never|remember|my name)/.test(low);
 }
 async function saveMemory(env,userId,text){
+  if(!isMemorable(text)) return;
   // Learn from corrections/preferences and apply later (tagged, boosted).
   const low = text.toLowerCase();
   const isCorrection = /(ভুল|ঠিক নয়|ঠিক না|এটা না|ওটা না|আগেরটা বাদ|correction|wrong|not that|instead|এর বদলে|বরং)/.test(low);
