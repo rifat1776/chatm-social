@@ -1768,7 +1768,7 @@ async function handleTelegramSetup(request, env, url) {
     description: "Chat করে Android APK, ছবি আর PDF বানান। সাধারণ প্রশ্নের উত্তরও পাবেন।\n" +
       "উদাহরণ: একটা calculator app বানাও" });
   await tgCall(env, "setMyShortDescription", {
-    short_description: "Chat করে APK, ছবি, PDF বানান — Rifat API" });
+    short_description: "Chat করে APK, ছবি, PDF বানান" });
   const me = await tgCall(env, "getMe", {});
   const info = await tgCall(env, "getWebhookInfo", {});
   const cmds = await tgCall(env, "getMyCommands", {});
@@ -2036,7 +2036,7 @@ async function tgCreateProject(env,chatId,userId,name){
   const proj={id,name:clean,created:Date.now(),updated:Date.now(),builds:[],code:""};
   await tgProjectSave(env,userId,proj);
   if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("tgactiveproject:"+userId,id);
-  await tgSend(env,chatId,"✅ Project তৈরি: "+clean+"\nএখন লিখুন কী app বানাব — যেমন: একটা calculator app বানাও\nএই project-এর history, code, build, version সব আলাদা থাকবে।",tgKeyboard());
+  await tgSend(env,chatId,"✅ Project তৈরি: "+clean+"\nএখন লিখুন কী app বানাব — যেমন: একটা calculator app বানাও",tgKeyboard());
 }
 async function tgProjectDashboard(env,chatId,userId){
   const list=await tgProjectList(env,userId);
@@ -2050,7 +2050,7 @@ async function tgProjectDashboard(env,chatId,userId){
     callback_data:"proj:open:"+pr.id}]);
   rows.push([{text:"➕ New app project",callback_data:"proj:new"}]);
   if(active) rows.push([{text:"✖ Project বন্ধ করুন ("+active.name+")",callback_data:"proj:close"}]);
-  await tgSend(env,chatId,"📁 Project Dashboard\nProject বেছে নিন — প্রতিটার history, code, build আর version আলাদা।",
+  await tgSend(env,chatId,"📁 Project Dashboard\nProject বেছে নিন।",
     {reply_markup:{inline_keyboard:rows}});
 }
 async function tgProjectOpen(env,chatId,userId,id){
@@ -2062,8 +2062,7 @@ async function tgProjectOpen(env,chatId,userId,id){
     "Version: "+(proj.versionName?"v"+proj.versionName:"এখনো build হয়নি")+"\n"+
     "Build: "+(proj.builds||[]).length+"টা"+
     (last?"\nশেষ build: "+last.status+" (v"+last.versionName+")":"")+
-    "\n\nএখন যা লিখবেন এই project-এর ভেতরেই হবে — chat, app বানানো, update। "+
-    "অন্য project-এর সঙ্গে মিশবে না।";
+    "\n\nএখন যা লিখবেন এই project-এর ভেতরেই হবে — chat, app বানানো, update।";
   await tgSend(env,chatId,text,{reply_markup:{inline_keyboard:[
     [{text:"🔨 App বানান / Update করুন",callback_data:"proj:build:"+id}],
     ...((proj.lastPrompt||(proj.builds||[]).length)?[[{text:"🔁 আবার try করুন (একই app)",callback_data:"proj:retry:"+id}]]:[]),
@@ -2495,7 +2494,7 @@ async function tgChat(env, chatId, userId, text, proj) {
     "If the user asks a question about this app, answer using this project context; " +
     "change/fix/feature instructions are built automatically for this same app.\n" : "") +
     "You are @apkinchatbot, Rifat API's Telegram assistant, created by " +
-    "Rifat Hossain from Rangpur district, Bangladesh. Reply in the user's own " +
+    "Rifat Hossain. Reply in the user's own " +
     "language and script (Bengali, Roman Bengali, or English), addressing them " +
     "respectfully (আপনি/করুন in Bengali). Answer the actual intent, detailed " +
     "when they ask to know something (numbered headline + explanation), never " +
@@ -2541,12 +2540,7 @@ const TG_WELCOME = "আসসালামু আলাইকুম! আমি @a
   "Chat করেই বানাতে পারবেন:\n📱 Android APK — যেমন: একটা calculator app বানাও\n" +
   "🖼 ছবি — যেমন: গ্রামের সূর্যাস্তের ছবি বানাও\n📄 PDF — যেমন: বিজ্ঞান নিয়ে PDF বানাও\n\n" +
   "সাধারণ প্রশ্নও করতে পারবেন। কোনো login লাগবে না।\n\n➕ New app project: আলাদা project বানিয়ে তার ভেতরে app তৈরি/update করুন। 📁 Projects: dashboard।";
-const TG_ADMIN_HELP = "🛠 Admin help\n\n" +
-  "Bot-এ command শুধু দুটি:\n/start — শুরু করুন\n/admin help — এই সাহায্য\n\n" +
-  "বাকি সব নিচের button দিয়ে:\n➕ New app project — নতুন app project\n" +
-  "📁 Projects — project dashboard\n🖼 Image — ছবি বানান\n📄 PDF — PDF বানান\n💬 Chat — সাধারণ chat\n\n" +
-  "App বানাতে project খুলে লিখুন — যেমন: একটা calculator app বানাও\n" +
-  "Channel: @chatmsocial\nAdmin: @Riffjb\nDeveloper: Rifat Hossain, রংপুর জেলা, বাংলাদেশ।";
+const TG_ADMIN_HELP = "🛠 Admin help\n\nAdmin: @Riffjb";
 
 async function handleTelegramWebhook(request, env, ctx, url) {
   if (!env.TELEGRAM_BOT_TOKEN)
@@ -2682,7 +2676,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
         else if (act === "open") await tgProjectOpen(env, chatId, userId, pid);
         else if (act === "close") {
           if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgactiveproject:" + userId);
-          await tgSend(env, chatId, "Project বন্ধ হলো। এখন সাধারণ bot mode।", tgKeyboard());
+          await tgSend(env, chatId, "Project বন্ধ হলো।", tgKeyboard());
         } else if (act === "build") {
           const pr = await tgProjectGet(env, userId, pid);
           if (pr && env.RATE_LIMIT_KV) {
@@ -2701,7 +2695,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
           const pr = await tgProjectGet(env, userId, pid);
           if (pr && env.RATE_LIMIT_KV) {
             await env.RATE_LIMIT_KV.put("tgactiveproject:" + userId, pid);
-            await tgSend(env, chatId, "💬 " + pr.name + " project-এ chat করুন।", tgKeyboard());
+            await tgSend(env, chatId, "💬 " + pr.name, tgKeyboard());
           }
         } else if (act === "del") {
           const pr = await tgProjectGet(env, userId, pid);
@@ -2815,7 +2809,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     if (/(ডেভেলপার|developer|কে তৈরি|কে বানিয়|who made|who created|tomake ke)/i.test(cleanText)
         && /(কে|who|সম্পর্কে|about)/i.test(cleanText)) {
       await tgSend(env, chatId,
-        "আমাকে তৈরি করেছেন Rifat Hossain, রংপুর জেলা, বাংলাদেশ।");
+        "আমাকে তৈরি করেছেন Rifat Hossain।");
       return;
     }
     if (env.RATE_LIMIT_KV) {
@@ -2831,7 +2825,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       if (pr) { await tgStartApk(env, origin, chatId, userId,
         tgProjectRetryPrompt(pr), ctx, job); return; }
       await tgSend(env, chatId,
-        "কোন project-এর app আবার বানাব? 📁 Projects থেকে project খুলে \"আবার try করো\" লিখুন।",
+        "কোন project-এর app আবার বানাব?",
         tgKeyboard());
       return;
     }
