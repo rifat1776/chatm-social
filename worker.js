@@ -925,7 +925,7 @@ function apkStepWeight(name){
   const n=String(name||"").toLowerCase();
   if(n.startsWith("set up job")) return 12;
   if(n.startsWith("prepare build tools")) return 20;
-  if(n.startsWith("set up java")||n.startsWith("setup java")) return 28;
+  if(n.includes("setup-java")||n.startsWith("set up java")||n.startsWith("setup java")) return 28;
   if(n.startsWith("write app source")) return 30;
   if(n.startsWith("compile resources")) return 42;
   if(n.startsWith("compile and sign")) return 88;
@@ -942,7 +942,7 @@ function apkStageText(name){
   const n=String(name||"").toLowerCase();
   if(n.startsWith("set up job")) return "GitHub build machine তৈরি হচ্ছে";
   if(n.startsWith("prepare build tools")) return "Build tools তৈরি হচ্ছে";
-  if(n.startsWith("set up java")||n.startsWith("setup java")) return "Java setup হচ্ছে";
+  if(n.includes("setup-java")||n.startsWith("set up java")||n.startsWith("setup java")) return "Java setup হচ্ছে";
   if(n.startsWith("write app source")) return "App code বসানো হচ্ছে";
   if(n.startsWith("compile resources")) return "App resources compile হচ্ছে";
   if(n.startsWith("compile and sign")) return "APK compile ও sign হচ্ছে";
@@ -997,12 +997,16 @@ async function apkBuildProgress(env,repo,id,rec){
     out.totalSteps=steps.length;
     let weight=0,current=null,failed=null;
     for(const s of steps){
-      if(s.status==="completed"&&(s.conclusion==="success"||s.conclusion==="skipped")){
+      const lname=String(s.name||"").toLowerCase();
+      if(s.status==="completed"&&s.conclusion==="failure"&&!failed) failed=s;
+      // শুধু সফল আসল step-ই percent বাড়াবে; skipped/post/complete নয়,
+      // আর ব্যর্থ ধাপের পরের কোনো step-ও নয়।
+      if(s.status==="completed"&&s.conclusion==="success"&&!failed
+          &&!lname.startsWith("post ")&&!lname.startsWith("complete job")){
         out.completedSteps++;
         weight=Math.max(weight,apkStepWeight(s.name));
-        if(String(s.name||"").toLowerCase().startsWith("publish apk")) out.publishDone=true;
+        if(lname.startsWith("publish apk")) out.publishDone=true;
       } else if(s.status==="in_progress"&&!current) current=s;
-      else if(s.status==="completed"&&s.conclusion==="failure"&&!failed) failed=s;
     }
     if(job.status==="completed"&&job.conclusion==="success") out.publishDone=true;
     if(failed||(job.status==="completed"&&job.conclusion&&job.conclusion!=="success")){
