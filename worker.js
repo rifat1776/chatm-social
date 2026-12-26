@@ -120,7 +120,7 @@ export default {
         apkProgress: "github-actions-steps",
         apkProgressPollSeconds: 5,
         apkIsolatedPackage: true,
-        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true,
+        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
@@ -1118,9 +1118,9 @@ function apkSlug(appName,prompt){
   if(!/^[a-z]/.test(slug)) slug="app"+slug;
   return slug.slice(0,24);
 }
-async function apkIdentity(env,userId,appName,prompt){
+async function apkIdentity(env,userId,appName,prompt,seedExtra){
   const specific=appName&&appName.toLowerCase()!=="my app";
-  const seed=userId+"|"+(specific?appName.toLowerCase()
+  const seed=userId+"|"+(seedExtra?seedExtra+"|":"")+(specific?appName.toLowerCase()
     :String(prompt||"").toLowerCase().replace(/\s+/g," ").trim());
   const hash=(await sha256Hex(seed)).slice(0,8);
   const packageName="com.rifat.app."+apkSlug(appName,prompt)+".a"+hash;
@@ -1183,6 +1183,7 @@ async function handleBotApi(request,env,ctx,url){
     if(!env.GITHUB_TOKEN)
       return json(env,{ok:false,error:"Server-এ GITHUB_TOKEN secret বসানো হয়নি, APK build চালু হয়নি",
         setup:"Cloudflare chatm-server Settings > Variables and secrets > GITHUB_TOKEN (fine-grained PAT, chatm-social repo, Actions: write)"},503);
+    const projectId=String(body.projectId||"").replace(/[^A-Za-z0-9_-]/g,"").slice(0,40);
     const appName=(String(body.appName||"My App").replace(/[^\p{L}\p{N} ]/gu,"").trim()||"My App").slice(0,40);
     // per-user + global daily limit (reset Asia/Dhaka 3pm, like chat)
     const day=dhakaDateKey(new Date());
@@ -1217,7 +1218,7 @@ async function handleBotApi(request,env,ctx,url){
     const identity=prevRec&&prevRec.packageName
       ? {packageName:prevRec.packageName,versionCode:prevRec.versionCode,
          versionName:prevRec.versionName}
-      : await apkIdentity(env,auth.userId,appName,prompt);
+      : await apkIdentity(env,auth.userId,appName,prompt,projectId?"proj:"+projectId:"");
     const pkg=identity.packageName;
     // 1) Gemini writes the app (single plain-Java Activity, no AndroidX)
     const sys="You are a senior Android engineer building a polished, professional, "
@@ -1286,6 +1287,10 @@ async function handleBotApi(request,env,ctx,url){
       +"fields, never mutable locals captured by anonymous inner classes or "
       +"lambdas - that is the most common compile failure; double-check every "
       +"variable used inside a click listener is a field or final.";
+    const prevCode=auth.admin?String(body.prevCode||"").slice(0,14000):"";
+    const sysFull=prevCode?sys+"\nPROJECT UPDATE: this project already has the app below. "
+      +"Keep its working features, package and design identity; apply the new request "
+      +"as an update and return the COMPLETE improved MainActivity.java:\n"+prevCode:sys;
     let source="";
     // Fast model first: helium code লিখতে 25s timeout পেরিয়ে যায়।
     const codeAttempts=[];
@@ -1329,7 +1334,7 @@ async function handleBotApi(request,env,ctx,url){
       try{
         // Streaming: code যত line লেখা হয়, percentage ততই আসলভাবে বাড়ে
         // (2%-এ আটকে থেকে হঠাৎ jump নয়)। 5% শুরু -> 38% code শেষ।
-        const up=await callGemini(key,model,{contents:[{role:"user",parts:[{text:sys+"\n\nApp request: "+prompt}]}],
+        const up=await callGemini(key,model,{contents:[{role:"user",parts:[{text:sysFull+"\n\nApp request: "+prompt}]}],
           generationConfig:{maxOutputTokens:16384,thinkingConfig:{thinkingLevel:think}}},true,timeoutMs);
         if(!up.ok||!up.body) continue;
         let raw="",lastEdit=0,lastPct=0;
@@ -1384,7 +1389,7 @@ async function handleBotApi(request,env,ctx,url){
     const rec0={buildId,userId:auth.userId,appName,prompt:prompt.slice(0,300),
       created:Date.now(),status:"queued",packageName:pkg,
       versionCode:identity.versionCode,versionName:identity.versionName,
-      keyTokenHash:await sha256Hex(keyToken)};
+      keyTokenHash:await sha256Hex(keyToken),projectId:projectId||undefined};
     if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkbuild:"+buildId,JSON.stringify(rec0),{expirationTtl:604800});
     const dispatch=(inputs)=>fetch(`https://api.github.com/repos/${repo}/actions/workflows/apk-build.yml/dispatches`,{
       method:"POST",
@@ -1414,6 +1419,18 @@ async function handleBotApi(request,env,ctx,url){
       await env.RATE_LIMIT_KV.put(apkGk,String(apkGused+1),{expirationTtl:172800});
     }
     const rec={...rec0,isolated,dispatched:true};
+    if(projectId&&env.RATE_LIMIT_KV){
+      const pk="tgproject:"+auth.userId+":"+projectId;
+      const proj=await env.RATE_LIMIT_KV.get(pk,"json").catch(()=>null);
+      if(proj){ proj.code=source.slice(0,60000); proj.packageName=pkg;
+        proj.versionCode=identity.versionCode; proj.versionName=identity.versionName;
+        proj.lastBuildId=buildId; proj.updated=Date.now();
+        proj.builds=[...(proj.builds||[]),{buildId,versionName:identity.versionName,
+          versionCode:identity.versionCode,at:Date.now(),status:"building",
+          prompt:prompt.slice(0,300)}].slice(-20);
+        await env.RATE_LIMIT_KV.put(pk,JSON.stringify(proj)).catch(()=>{});
+      }
+    }
     if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkbuild:"+buildId,JSON.stringify(rec),{expirationTtl:604800});
     const base=new URL(request.url).origin;
     return json(env,{ok:true,buildId,status:"queued",percent:40,appName,packageName:pkg,versionCode:identity.versionCode,versionName:identity.versionName,isolated,
@@ -1520,13 +1537,14 @@ function tgKeyboard() {
   // Persistent reply buttons: সবসময় নিচে দেখা যাবে।
   return { reply_markup: {
     keyboard: [
+      [{ text: "➕ New Project" }, { text: "📁 Projects" }],
       [{ text: "📱 APK" }, { text: "🖼 Image" }],
       [{ text: "📄 PDF" }, { text: "💬 Chat" }],
     ],
     resize_keyboard: true, is_persistent: true,
   } };
 }
-const TG_BUTTONS = { "📱 apk": "apk", "🖼 image": "image",
+const TG_BUTTONS = { "➕ new project": "newproject", "📁 projects": "projects", "📱 apk": "apk", "🖼 image": "image",
   "📄 pdf": "pdf", "💬 chat": "chat",
   apk: "apk", image: "image", pdf: "pdf", chat: "chat" };
 const TG_MODE_ASK = { apk: "কী app বানাব? লিখুন — যেমন: একটা calculator app",
@@ -1671,6 +1689,8 @@ async function handleTelegramSetup(request, env, url) {
     { command: "apk", description: "Chat করে APK বানান" },
     { command: "image", description: "ছবি বানান" },
     { command: "pdf", description: "PDF বানান" },
+    { command: "projects", description: "আমার project dashboard" },
+    { command: "newproject", description: "নতুন project বানান" },
     { command: "limit", description: "আজকের limit দেখুন" },
     { command: "help", description: "সাহায্য" },
   ] });
@@ -1792,9 +1812,86 @@ async function tgTyping(env, chatId, action) {
   await tgCall(env, "sendChatAction",
     { chat_id: chatId, action: action || "typing" }).catch(() => {});
 }
+
+// ---- Temporary project system (isolated per user + project) ----
+// KV: tgprojects:<userId> list, tgproject:<userId>:<id> record (history,
+// code, builds, version), tgactiveproject:<userId>. No active project =
+// old bot behaviour unchanged.
+async function tgProjectList(env,userId){
+  if(!env.RATE_LIMIT_KV) return [];
+  return await env.RATE_LIMIT_KV.get("tgprojects:"+userId,"json").catch(()=>[])||[];
+}
+async function tgProjectGet(env,userId,id){
+  if(!env.RATE_LIMIT_KV||!id) return null;
+  return await env.RATE_LIMIT_KV.get("tgproject:"+userId+":"+id,"json").catch(()=>null);
+}
+async function tgProjectSave(env,userId,proj){
+  if(!env.RATE_LIMIT_KV) return;
+  proj.updated=Date.now();
+  await env.RATE_LIMIT_KV.put("tgproject:"+userId+":"+proj.id,JSON.stringify(proj));
+  const list=await tgProjectList(env,userId);
+  const i=list.findIndex(x=>x.id===proj.id);
+  const meta={id:proj.id,name:proj.name,created:proj.created,updated:proj.updated,
+    builds:(proj.builds||[]).length,versionName:proj.versionName||null,
+    packageName:proj.packageName||null};
+  if(i>=0) list[i]=meta; else list.push(meta);
+  await env.RATE_LIMIT_KV.put("tgprojects:"+userId,JSON.stringify(list.slice(-30)));
+}
+async function tgActiveProject(env,userId){
+  if(!env.RATE_LIMIT_KV) return null;
+  const id=await env.RATE_LIMIT_KV.get("tgactiveproject:"+userId).catch(()=>null);
+  return id?await tgProjectGet(env,userId,id):null;
+}
+async function tgCreateProject(env,chatId,userId,name){
+  const clean=String(name||"").replace(/[^\p{L}\p{N} ]/gu,"").trim().slice(0,40);
+  if(clean.length<2){ await tgSend(env,chatId,"Project-এর ঠিক নাম লিখুন।"); return; }
+  const list=await tgProjectList(env,userId);
+  if(list.length>=20){ await tgSend(env,chatId,"সর্বোচ্চ 20টা project রাখা যাবে। পুরোনো একটা delete করুন।"); return; }
+  const id="p"+(await sha256Hex(userId+"|"+clean+"|"+Date.now())).slice(0,12);
+  const proj={id,name:clean,created:Date.now(),updated:Date.now(),builds:[],code:""};
+  await tgProjectSave(env,userId,proj);
+  if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("tgactiveproject:"+userId,id);
+  await tgSend(env,chatId,"✅ Project তৈরি: "+clean+"\nএখন লিখুন কী app বানাব — যেমন: একটা calculator app বানাও\nএই project-এর history, code, build, version সব আলাদা থাকবে।",tgKeyboard());
+}
+async function tgProjectDashboard(env,chatId,userId){
+  const list=await tgProjectList(env,userId);
+  const active=await tgActiveProject(env,userId);
+  if(!list.length){
+    await tgSend(env,chatId,"📁 এখনো কোনো project নেই।\n➕ New Project চাপুন, নাম দিন, তারপর chat করেই app বানান ও update করুন।",tgKeyboard());
+    return;
+  }
+  const rows=list.slice().reverse().map(pr=>[{text:(active&&active.id===pr.id?"✅ ":"📁 ")+pr.name+
+    (pr.versionName?"  v"+pr.versionName:"")+"  ("+(pr.builds||0)+" build)",
+    callback_data:"proj:open:"+pr.id}]);
+  rows.push([{text:"➕ New Project",callback_data:"proj:new"}]);
+  if(active) rows.push([{text:"✖ Project বন্ধ করুন ("+active.name+")",callback_data:"proj:close"}]);
+  await tgSend(env,chatId,"📁 Project Dashboard\nProject বেছে নিন — প্রতিটার history, code, build আর version আলাদা।",
+    {reply_markup:{inline_keyboard:rows}});
+}
+async function tgProjectOpen(env,chatId,userId,id){
+  const proj=await tgProjectGet(env,userId,id);
+  if(!proj){ await tgSend(env,chatId,"Project পাওয়া গেল না।"); return; }
+  if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("tgactiveproject:"+userId,id);
+  const last=(proj.builds||[]).slice(-1)[0];
+  const text="📁 "+proj.name+"\n"+
+    "Version: "+(proj.versionName?"v"+proj.versionName:"এখনো build হয়নি")+"\n"+
+    "Build: "+(proj.builds||[]).length+"টা"+
+    (last?"\nশেষ build: "+last.status+" (v"+last.versionName+")":"")+
+    "\n\nএখন যা লিখবেন এই project-এর ভেতরেই হবে — chat, app বানানো, update। "+
+    "অন্য project-এর সঙ্গে মিশবে না।";
+  await tgSend(env,chatId,text,{reply_markup:{inline_keyboard:[
+    [{text:"🔨 App বানান / Update করুন",callback_data:"proj:build:"+id}],
+    [{text:"💬 এই project-এ Chat",callback_data:"proj:chat:"+id}],
+    [{text:"🗑 Project Delete",callback_data:"proj:del:"+id}],
+    [{text:"⬅ Dashboard",callback_data:"proj:list"}],
+  ]}});
+}
 async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
-  const appName = (job && job.appName) || tgAppName(prompt);
+  const proj = (job && job.projectId)
+    ? await tgProjectGet(env, userId, job.projectId)
+    : await tgActiveProject(env, userId);
+  const appName = proj ? proj.name : ((job && job.appName) || tgAppName(prompt));
   let sent = null;
   if (job && job.messageId) {
     await tgCall(env, "editMessageText", { chat_id: chatId,
@@ -1821,12 +1918,15 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
       userId, appName, prompt: String(prompt || "").slice(0, 500),
       created: (prev && prev.created) || Date.now(), phase: "codegen",
       attempts: (prev && prev.attempts) || 0, codegenStarted: Date.now(),
+      projectId: proj ? proj.id : undefined,
       lastPercent: Math.max(2, (prev && prev.lastPercent) || 2),
       lastStage: "App code বানাচ্ছি" }), { expirationTtl: 3600 }).catch(() => {});
     await tgSetBuilding(env, userId, earlyBuildId);
   }
   const { status, data } = await tgInternalApi(env, origin, "/v1/apk/build",
     "POST", userId, { prompt, appName, userId,
+      projectId: proj ? proj.id : undefined,
+      prevCode: proj && proj.code ? proj.code : undefined,
       buildId: earlyBuildId || undefined,
       longCodegen: Boolean(job && (job.viaQueue || job.attempts)) });
   if (!data.ok) {
@@ -1843,6 +1943,7 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
   }
   const messageId = sent && sent.result ? sent.result.message_id : null;
   const rec = { buildId: data.buildId, chatId, messageId, userId, appName, phase: "dispatched",
+    projectId: proj ? proj.id : undefined,
     prompt: String(prompt || "").slice(0, 500),
     created: Date.now(), lastPercent: data.percent || 40,
     lastStage: data.stage || "GitHub queue-তে পাঠানো হয়েছে" };
@@ -1940,6 +2041,9 @@ async function tgCheckOne(env, origin, rec) {
       } catch {}
     }
     if (doc && doc.ok) {
+      if (rec.projectId) { const pr=await tgProjectGet(env,rec.userId,rec.projectId);
+        if(pr){ pr.builds=(pr.builds||[]).map(b=>b.buildId===rec.buildId?{...b,status:"done"}:b);
+          await tgProjectSave(env,rec.userId,pr).catch(()=>{}); } }
       if (env.RATE_LIMIT_KV) { await env.RATE_LIMIT_KV.delete(key);
         await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId); }
       return true;
@@ -2168,7 +2272,7 @@ async function tgPdf(env, chatId, userId, prompt) {
   if (!sent || !sent.ok) await tgSend(env, chatId, "❌ PDF পাঠানো গেল না, আবার try করুন।");
 }
 
-async function tgChat(env, chatId, userId, text) {
+async function tgChat(env, chatId, userId, text, proj) {
   const quota = await tgQuota(env, "tgchat", userId, TG_CHAT_LIMIT);
   if (!quota.allowed) {
     await tgSend(env, chatId, "❌ আজকের chat limit শেষ, বিকেল 3টার পর আবার try করুন।");
@@ -2177,11 +2281,14 @@ async function tgChat(env, chatId, userId, text) {
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
   let history = [];
   if (env.RATE_LIMIT_KV) {
-    history = await env.RATE_LIMIT_KV.get("tgchat-history:" + userId, "json")
+    history = await env.RATE_LIMIT_KV.get("tgchat-history:" + userId +
+      (proj ? ":proj:" + proj.id : ""), "json")
       .catch(() => []) || [];
   }
-  const memory = await loadMemory(env, userId, text).catch(() => []);
-  let system = "You are @apkinchatbot, Rifat API's Telegram assistant, created by " +
+  const memory = await loadMemory(env, proj ? userId + ":proj:" + proj.id : userId, text).catch(() => []);
+  let system = (proj ? "Active project: " + proj.name +
+    ". This chat belongs only to this project; its app/version/builds are separate.\n" : "") +
+    "You are @apkinchatbot, Rifat API's Telegram assistant, created by " +
     "Rifat Hossain from Rangpur district, Bangladesh. Reply in the user's own " +
     "language and script (Bengali, Roman Bengali, or English), addressing them " +
     "respectfully (আপনি/করুন in Bengali). Answer the actual intent, detailed " +
@@ -2206,11 +2313,12 @@ async function tgChat(env, chatId, userId, text) {
   history.push({ role: "user", text: text.slice(0, 1000) },
     { role: "model", text: reply.slice(0, 2000) });
   if (env.RATE_LIMIT_KV) {
-    await env.RATE_LIMIT_KV.put("tgchat-history:" + userId,
+    await env.RATE_LIMIT_KV.put("tgchat-history:" + userId +
+      (proj ? ":proj:" + proj.id : ""),
       JSON.stringify(history.slice(-16)), { expirationTtl: 2592000 })
       .catch(() => {});
   }
-  saveMemory(env, userId, text).catch(() => {});
+  saveMemory(env, proj ? userId + ":proj:" + proj.id : userId, text).catch(() => {});
 }
 
 async function tgLimitText(env, userId) {
@@ -2225,7 +2333,7 @@ async function tgLimitText(env, userId) {
 const TG_WELCOME = "আসসালামু আলাইকুম! আমি @apkinchatbot — Rifat API।\n\n" +
   "Chat করেই বানাতে পারবেন:\n📱 Android APK — যেমন: একটা calculator app বানাও\n" +
   "🖼 ছবি — যেমন: গ্রামের সূর্যাস্তের ছবি বানাও\n📄 PDF — যেমন: বিজ্ঞান নিয়ে PDF বানাও\n\n" +
-  "সাধারণ প্রশ্নও করতে পারবেন। কোনো login লাগবে না।";
+  "সাধারণ প্রশ্নও করতে পারবেন। কোনো login লাগবে না।\n\n➕ New Project: আলাদা project বানিয়ে তার ভেতরে app তৈরি/update করুন। 📁 Projects: dashboard।";
 
 async function handleTelegramWebhook(request, env, ctx, url) {
   if (!env.TELEGRAM_BOT_TOKEN)
@@ -2351,6 +2459,51 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       } else if (!(await tgCall(env, "answerCallbackQuery",
           { callback_query_id: cq.id }), await tgIsMember(env, cq.from.id, userId))) {
         await tgJoinPrompt(env, chatId);
+      } else if (String(cq.data || "").startsWith("proj:")) {
+        const parts = String(cq.data).split(":");
+        const act = parts[1], pid = parts[2] || "";
+        if (act === "new") {
+          if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("tgmode:" + userId, "newproject", { expirationTtl: 600 });
+          await tgSend(env, chatId, "➕ নতুন project-এর নাম লিখুন — যেমন: Calculator App");
+        } else if (act === "list") await tgProjectDashboard(env, chatId, userId);
+        else if (act === "open") await tgProjectOpen(env, chatId, userId, pid);
+        else if (act === "close") {
+          if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgactiveproject:" + userId);
+          await tgSend(env, chatId, "Project বন্ধ হলো। এখন সাধারণ bot mode।", tgKeyboard());
+        } else if (act === "build") {
+          const pr = await tgProjectGet(env, userId, pid);
+          if (pr && env.RATE_LIMIT_KV) {
+            await env.RATE_LIMIT_KV.put("tgactiveproject:" + userId, pid);
+            await env.RATE_LIMIT_KV.put("tgmode:" + userId, "apk", { expirationTtl: 600 });
+            await tgSend(env, chatId, "🔨 " + pr.name + ": কী app বানাব / কী update করব লিখুন।");
+          }
+        } else if (act === "chat") {
+          const pr = await tgProjectGet(env, userId, pid);
+          if (pr && env.RATE_LIMIT_KV) {
+            await env.RATE_LIMIT_KV.put("tgactiveproject:" + userId, pid);
+            await tgSend(env, chatId, "💬 " + pr.name + " project-এ chat করুন।", tgKeyboard());
+          }
+        } else if (act === "del") {
+          const pr = await tgProjectGet(env, userId, pid);
+          if (pr) await tgSend(env, chatId,
+            "🗑 সত্যিই \"" + pr.name + "\" project delete করবেন?\nএর history, code আর build record মুছে যাবে।",
+            { reply_markup: { inline_keyboard: [
+              [{ text: "✅ হ্যাঁ, Delete করুন", callback_data: "proj:delok:" + pid }],
+              [{ text: "❌ না, থাক", callback_data: "proj:open:" + pid }],
+            ] } });
+        } else if (act === "delok") {
+          const pr = await tgProjectGet(env, userId, pid);
+          if (env.RATE_LIMIT_KV) {
+            await env.RATE_LIMIT_KV.delete("tgproject:" + userId + ":" + pid);
+            await env.RATE_LIMIT_KV.delete("tgchat-history:" + userId + ":proj:" + pid);
+            const list = (await tgProjectList(env, userId)).filter(x => x.id !== pid);
+            await env.RATE_LIMIT_KV.put("tgprojects:" + userId, JSON.stringify(list));
+            const actId = await env.RATE_LIMIT_KV.get("tgactiveproject:" + userId);
+            if (actId === pid) await env.RATE_LIMIT_KV.delete("tgactiveproject:" + userId);
+          }
+          await tgSend(env, chatId, "🗑 " + (pr ? pr.name : "Project") + " delete হলো।", tgKeyboard());
+          await tgProjectDashboard(env, chatId, userId);
+        }
       } else if (cq.data === "limit") {
         await tgSend(env, chatId, await tgLimitText(env, userId));
       } else if (String(cq.data || "").startsWith("mode:")) {
@@ -2410,6 +2563,23 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
       return;
     }
+    if (/^\/(projects|dashboard)\b/.test(low)) {
+      await tgProjectDashboard(env, chatId, userId); return;
+    }
+    if (/^\/newproject\b/.test(low)) {
+      const nm = cleanText.replace(/^\/newproject(@\w+)?\s*/i, "").trim();
+      if (nm.length >= 2) { await tgCreateProject(env, chatId, userId, nm); }
+      else {
+        if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("tgmode:" + userId, "newproject", { expirationTtl: 600 });
+        await tgSend(env, chatId, "➕ নতুন project-এর নাম লিখুন — যেমন: Calculator App");
+      }
+      return;
+    }
+    if (/^\/closeproject\b/.test(low)) {
+      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgactiveproject:" + userId);
+      await tgSend(env, chatId, "Project বন্ধ হলো। এখন সাধারণ bot mode।", tgKeyboard());
+      return;
+    }
     if (/^\/limit\b/.test(low)) {
       await tgSend(env, chatId, await tgLimitText(env, userId));
       return;
@@ -2420,6 +2590,12 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       return;
     }
     const buttonMode = TG_BUTTONS[low];
+    if (buttonMode === "projects") { await tgProjectDashboard(env, chatId, userId); return; }
+    if (buttonMode === "newproject") {
+      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("tgmode:" + userId, "newproject", { expirationTtl: 600 });
+      await tgSend(env, chatId, "➕ নতুন project-এর নাম লিখুন — যেমন: Calculator App", tgKeyboard());
+      return;
+    }
     if (buttonMode) {
       if (buttonMode === "chat") {
         if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
@@ -2436,6 +2612,14 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       await tgSend(env, chatId,
         "আমাকে তৈরি করেছেন Rifat Hossain, রংপুর জেলা, বাংলাদেশ।");
       return;
+    }
+    if (env.RATE_LIMIT_KV) {
+      const m0 = await env.RATE_LIMIT_KV.get("tgmode:" + userId);
+      if (m0 === "newproject" && !cleanText.startsWith("/")) {
+        await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
+        await tgCreateProject(env, chatId, userId, cleanText);
+        return;
+      }
     }
     let intent = tgIntent(cleanText);
     let prompt = tgStripCommand(cleanText);
@@ -2461,7 +2645,8 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     if (intent === "apk") await tgStartApk(env, origin, chatId, userId, prompt, ctx, job);
     else if (intent === "image") await tgImage(env, chatId, userId, prompt);
     else if (intent === "pdf") await tgPdf(env, chatId, userId, prompt);
-    else await tgChat(env, chatId, userId, cleanText);
+    else await tgChat(env, chatId, userId, cleanText,
+      await tgActiveProject(env, userId));
   } catch (e) {
     try {
       const chatId = update.message && update.message.chat.id;
