@@ -1328,14 +1328,15 @@ async function handleBotApi(request,env,ctx,url){
       // strong model (Hydrogen/Helium, medium thinking) প্রথমে, weak
       // Flash-Lite শুধু শেষ fallback। আগে Flash-Lite আগে থাকায় app
       // দুর্বল হতো। আলাদা project-এর key ব্যবহার (quota আলাদা)।
-      if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],70000,"low"]);
-      if(keys[2]) codeAttempts.push(["gemini-helium",keys[2],70000,"low"]);
-      if(keys[4]) codeAttempts.push(["gemini-3.5-flash-lite",keys[4],70000,"low"]);
+      if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],55000,"low"]);
+      if(keys[2]) codeAttempts.push(["gemini-helium",keys[2],55000,"low"]);
+      if(keys[4]) codeAttempts.push(["gemini-3.5-flash-lite",keys[4],55000,"low"]);
+      if(keys[5]) codeAttempts.push(["gemini-3.5-flash-lite",keys[5],55000,"low"]);
     }else{
       if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],14000,"low"]);
       for(const key of keys.slice(2,4)) codeAttempts.push(["gemini-3.5-flash-lite",key,10000,"low"]);
     }
-    const codeDeadline=Date.now()+(longCodegen?75000:24000);
+    const codeDeadline=Date.now()+(longCodegen?58000:24000);
     // Quality gate: ছোট/stub code গ্রহণ নয়; দুর্বল হলে পরের strong
     // model আবার লিখবে, সেরাটা fallback হিসেবে থাকবে।
     const qualityScore=(t)=>{
@@ -1409,7 +1410,7 @@ async function handleBotApi(request,env,ctx,url){
           } else if(--pending<=0) resolve();
         });
       });
-      setTimeout(resolve,longCodegen?75000:24000);
+      setTimeout(resolve,longCodegen?58000:24000);
     });
     if(!source) source=bestSource;
     source=source.replace(/^```(?:java)?/m,"").replace(/```$/m,"").trim();
