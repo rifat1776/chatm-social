@@ -1199,7 +1199,16 @@ async function handleBotApi(request,env,ctx,url){
       +"handle rotation/process restart gracefully for key state, format numbers/dates "
       +"nicely, confirm destructive actions. UI language matches the user request language. "
       +"If the request is vague, build the most useful complete version of that app type "
-      +"with sensible sample-free starting state.";
+      +"with sensible sample-free starting state.\n"
+      +"COMPILE SAFETY (mandatory, code is compiled with javac against android.jar only): "
+      +"imports only from android.* and java.*; NEVER reference R.*, findViewById, "
+      +"AndroidX, Material, Kotlin, or any external class; every class you use must be "
+      +"imported or fully qualified; no var, records, text blocks, switch expressions, "
+      +"or pattern matching; variables captured by click listeners must be final or "
+      +"effectively final (use final locals or fields); no duplicate method/variable "
+      +"names; check every brace, parenthesis and semicolon; onCreate calls "
+      +"setContentView exactly once; do not call methods that do not exist on Android "
+      +"API 24-34 classes; prefer simple, certain APIs over clever ones.";
     let source="";
     // Fast model first: helium code লিখতে 25s timeout পেরিয়ে যায়।
     const codeAttempts=[];
@@ -1214,7 +1223,9 @@ async function handleBotApi(request,env,ctx,url){
         if(!up.ok) continue;
         const data=await up.json().catch(()=>null);
         const text=(data?.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("").trim();
-        if(text.includes("class MainActivity")&&!/TODO|lorem ipsum|placeholder/i.test(text)){ source=text; break; }
+        if(text.includes("class MainActivity")
+          &&!/TODO|lorem ipsum|placeholder|androidx|findViewById|\bR\.(id|layout|drawable|string)\b/i.test(text)
+          && (text.match(/\{/g)||[]).length===(text.match(/\}/g)||[]).length){ source=text; break; }
       }catch{}
     }
     source=source.replace(/^```(?:java)?/m,"").replace(/```$/m,"").trim();
