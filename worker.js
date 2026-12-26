@@ -96,6 +96,7 @@ export default {
       return json(env, {
         ok: true,
         service: "chatm-server",
+        apiName: "Rifat API",
         geminiKeyConfigured: geminiKeys(env).length > 0,
         geminiKeyCount: geminiKeys(env).length,
         appTokenConfigured: Boolean(env.APP_TOKEN),
@@ -113,6 +114,9 @@ export default {
         liveConfigured: geminiKeys(env).length > 0,
         liveModel: LIVE_MODELS[0],
         liveVoice: "Aoede",
+        apkApi: true,
+        apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
+        apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
       });
     }
 
@@ -170,6 +174,10 @@ export default {
         return json(env, { ok: false, error: "POST ব্যবহার করো" }, 405);
       }
       return handleImage(request, env, ctx);
+    }
+
+    if (url.pathname.startsWith("/v1/")) {
+      return handleBotApi(request, env, ctx, url);
     }
 
     if (url.pathname === "/chat") {
@@ -868,13 +876,179 @@ async function saveMemory(env,userId,text){
   if(lesson) await storeMemoryRow(env,GLOBAL_MEMORY_ID,"[correction] "+lesson).catch(()=>{});
 }
 
+// ---- Rifat API v1 (Bot API): APK building for Telegram bot / other clients ----
+// Auth: X-Api-Key = per-user key (cmk_..., issued via POST /v1/keys with
+// admin X-App-Token) OR master bot key: X-App-Token / env.BOT_API_KEY +
+// X-User-Id (e.g. Telegram user id). Secrets stay in Cloudflare only.
+// Build: Gemini writes one plain-Java MainActivity -> GitHub Actions
+// workflow apk-build.yml compiles + signs debug APK -> asset in the
+// "apk-builds" prerelease. Needs env.GITHUB_TOKEN secret (fine-grained
+// PAT, Actions write on the build repo only) to dispatch the workflow.
+const APK_REPO_DEFAULT = "rifat1776/chatm-social";
+async function sha256Hex(text){
+  const buf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+function randomId(prefix){
+  const a=new Uint8Array(12); crypto.getRandomValues(a);
+  return prefix+[...a].map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+async function botAuth(request,env,bodyUserId){
+  const apiKey=(request.headers.get("x-api-key")||"").trim();
+  const bearer=(request.headers.get("authorization")||"").replace(/^Bearer\s+/i,"").trim();
+  const key=apiKey||bearer;
+  const headerUser=cleanUserId(request.headers.get("x-user-id"))||cleanUserId(bodyUserId)||
+    String(request.headers.get("x-user-id")||bodyUserId||"").replace(/[^A-Za-z0-9_-]/g,"").slice(0,64);
+  if(key && env.BOT_API_KEY && timingSafeEqual(key,env.BOT_API_KEY))
+    return {userId:headerUser||"bot",limit:positiveInt(env.APK_DAILY_LIMIT_PER_USER,3),master:true};
+  const appToken=request.headers.get("x-app-token")||"";
+  if(env.APP_TOKEN && timingSafeEqual(appToken,env.APP_TOKEN))
+    return {userId:headerUser||"admin",limit:positiveInt(env.APK_DAILY_LIMIT_PER_USER,3),master:true,admin:true};
+  if(key.startsWith("cmk_") && env.RATE_LIMIT_KV){
+    const rec=await env.RATE_LIMIT_KV.get("apikey:"+await sha256Hex(key),"json").catch(()=>null);
+    if(rec && rec.userId) return {userId:String(rec.userId),limit:positiveInt(rec.limit,3),master:false};
+  }
+  return null;
+}
+async function handleBotApi(request,env,ctx,url){
+  const path=url.pathname;
+  if(path==="/v1/keys" && request.method==="POST"){
+    const auth=await botAuth(request,env,"");
+    if(!auth||!auth.admin) return json(env,{ok:false,error:"Admin X-App-Token লাগবে"},401);
+    let body={}; try{body=await request.json();}catch{}
+    const userId=String(body.userId||"").replace(/[^A-Za-z0-9_-]/g,"").slice(0,64);
+    if(!userId) return json(env,{ok:false,error:"userId লাগবে"},400);
+    if(!env.RATE_LIMIT_KV) return json(env,{ok:false,error:"KV নেই"},500);
+    const key=randomId("cmk_")+randomId("");
+    const limit=Math.min(50,positiveInt(body.limit,positiveInt(env.APK_DAILY_LIMIT_PER_USER,3)));
+    await env.RATE_LIMIT_KV.put("apikey:"+await sha256Hex(key),
+      JSON.stringify({userId,limit,created:Date.now()}));
+    return json(env,{ok:true,apiKey:key,userId,limitPerDay:limit,
+      note:"Key একবারই দেখানো হলো, server-এ শুধু hash আছে"});
+  }
+  if(path==="/v1/apk/build" && request.method==="POST"){
+    let body={}; try{body=await request.json();}catch{return json(env,{ok:false,error:"JSON ঠিক নেই"},400);}
+    const auth=await botAuth(request,env,body.userId);
+    if(!auth) return json(env,{ok:false,error:"X-Api-Key ঠিক নেই"},401);
+    const prompt=String(body.prompt||body.description||"").trim().slice(0,2000);
+    if(prompt.length<5) return json(env,{ok:false,error:"prompt লাগবে (কী app বানাতে হবে)"},400);
+    if(!env.GITHUB_TOKEN)
+      return json(env,{ok:false,error:"Server-এ GITHUB_TOKEN secret বসানো হয়নি, APK build চালু হয়নি",
+        setup:"Cloudflare chatm-server Settings > Variables and secrets > GITHUB_TOKEN (fine-grained PAT, chatm-social repo, Actions: write)"},503);
+    const appName=(String(body.appName||"My App").replace(/[^\p{L}\p{N} ]/gu,"").trim()||"My App").slice(0,40);
+    // per-user + global daily limit (reset Asia/Dhaka 3pm, like chat)
+    const day=dhakaDateKey(new Date());
+    if(env.RATE_LIMIT_KV){
+      const uk=`apk:${day}:${auth.userId}`, gk=`apk:${day}:__global__`;
+      const used=Number(await env.RATE_LIMIT_KV.get(uk))||0;
+      const gused=Number(await env.RATE_LIMIT_KV.get(gk))||0;
+      const glimit=positiveInt(env.APK_DAILY_LIMIT_GLOBAL,20);
+      if(used>=auth.limit) return json(env,{ok:false,error:"আজকের APK limit শেষ, বিকেল 3টার পর আবার try করুন",limit:auth.limit,used},429);
+      if(gused>=glimit) return json(env,{ok:false,error:"আজকের মোট APK limit শেষ",limit:glimit,used:gused},429);
+      await env.RATE_LIMIT_KV.put(uk,String(used+1),{expirationTtl:172800});
+      await env.RATE_LIMIT_KV.put(gk,String(gused+1),{expirationTtl:172800});
+    }
+    if(!env.GITHUB_TOKEN)
+      return json(env,{ok:false,error:"Server-এ GITHUB_TOKEN secret বসানো হয়নি, APK build চালু হয়নি",
+        setup:"Cloudflare chatm-server Settings > Variables and secrets > GITHUB_TOKEN (fine-grained PAT, chatm-social repo, Actions: write)"},503);
+    const buildId=randomId("b");
+    // 1) Gemini writes the app (single plain-Java Activity, no AndroidX)
+    const sys="You write ONE complete Android MainActivity.java file. Plain Java, package com.chatm.generated, extends android.app.Activity, NO AndroidX, NO external libraries, NO internet permission use, build UI in code. Reply ONLY Java code, no markdown fences, max 250 lines. App name: "+appName;
+    let source="";
+    for(const key of geminiKeys(env)){
+      try{
+        const up=await callGemini(key,"gemini-helium",{contents:[{role:"user",parts:[{text:sys+"\n\nApp request: "+prompt}]}],
+          generationConfig:{maxOutputTokens:4096,thinkingConfig:{thinkingLevel:"minimal"}}},false);
+        if(!up.ok) continue;
+        const data=await up.json().catch(()=>null);
+        source=(data?.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("").trim();
+        if(source) break;
+      }catch{}
+    }
+    source=source.replace(/^```(?:java)?/m,"").replace(/```$/m,"").trim();
+    if(!source.includes("class MainActivity")||source.length>30000)
+      return json(env,{ok:false,error:"App code বানানো গেল না, আবার try করুন"},502);
+    if(!source.includes("package com.chatm.generated"))
+      source="package com.chatm.generated;\n"+source.replace(/^package\s+[\w.]+;/m,"");
+    // 2) Dispatch GitHub Actions build
+    const repo=env.GITHUB_REPO||APK_REPO_DEFAULT;
+    const b64=btoa(unescape(encodeURIComponent(source)));
+    const disp=await fetch(`https://api.github.com/repos/${repo}/actions/workflows/apk-build.yml/dispatches`,{
+      method:"POST",
+      headers:{authorization:"Bearer "+env.GITHUB_TOKEN,accept:"application/vnd.github+json",
+        "content-type":"application/json","user-agent":"chatm-server"},
+      body:JSON.stringify({ref:env.GITHUB_BRANCH||"main",
+        inputs:{build_id:buildId,app_name:appName,source_b64:b64}})});
+    if(disp.status!==204){
+      const t=await disp.text().catch(()=>"");
+      return json(env,{ok:false,error:"Build শুরু করা গেল না (GitHub "+disp.status+")",detail:t.slice(0,200)},502);
+    }
+    const rec={buildId,userId:auth.userId,appName,prompt:prompt.slice(0,300),created:Date.now(),status:"queued"};
+    if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkbuild:"+buildId,JSON.stringify(rec),{expirationTtl:604800});
+    const base=new URL(request.url).origin;
+    return json(env,{ok:true,buildId,status:"queued",percent:5,appName,
+      statusUrl:base+"/v1/apk/status?id="+buildId,
+      downloadUrl:base+"/v1/apk/download?id="+buildId,
+      note:"Status poll করুন, percent 100 হলে downloadUrl থেকে APK নিন (3-5 মিনিট)"},202);
+  }
+  if((path==="/v1/apk/status"||path==="/v1/apk/download") && request.method==="GET"){
+    const auth=await botAuth(request,env,url.searchParams.get("userId"));
+    if(!auth) return json(env,{ok:false,error:"X-Api-Key ঠিক নেই"},401);
+    const id=String(url.searchParams.get("id")||"").replace(/[^A-Za-z0-9_-]/g,"").slice(0,64);
+    if(!id) return json(env,{ok:false,error:"id লাগবে"},400);
+    let rec=null;
+    if(env.RATE_LIMIT_KV) rec=await env.RATE_LIMIT_KV.get("apkbuild:"+id,"json").catch(()=>null);
+    if(rec && !auth.master && rec.userId!==auth.userId)
+      return json(env,{ok:false,error:"এই build আপনার নয়"},403);
+    const repo=env.GITHUB_REPO||APK_REPO_DEFAULT;
+    const assetUrl=`https://github.com/${repo}/releases/download/apk-builds/apk-${id}.apk`;
+    // Done? public asset HEAD (no token needed)
+    let done=false;
+    try{ const h=await fetch(assetUrl,{method:"HEAD",redirect:"follow"}); done=h.ok; }catch{}
+    if(path.endsWith("/download")){
+      if(!done) return json(env,{ok:false,status:"building",error:"APK এখনো তৈরি হয়নি, status দেখুন"},409);
+      return Response.redirect(assetUrl,302);
+    }
+    if(done) return json(env,{ok:true,buildId:id,status:"done",percent:100,
+      downloadUrl:new URL(request.url).origin+"/v1/apk/download?id="+id,apkUrl:assetUrl});
+    // Estimate percent from GitHub run state + elapsed
+    let status="building",percent=20;
+    const elapsedMin=rec?Math.max(0,(Date.now()-rec.created)/60000):1;
+    percent=Math.min(90,Math.round(15+elapsedMin*18));
+    try{
+      const headers={"user-agent":"chatm-server",accept:"application/vnd.github+json"};
+      if(env.GITHUB_TOKEN) headers.authorization="Bearer "+env.GITHUB_TOKEN;
+      const r=await fetch(`https://api.github.com/repos/${repo}/actions/runs?per_page=20`,{headers});
+      if(r.ok){ const d=await r.json();
+        const run=(d.workflow_runs||[]).find(x=>(x.name||"").includes(id)||(x.display_title||"").includes(id));
+        if(run){ if(run.status==="queued"){status="queued";percent=10;}
+          else if(run.status==="completed"&&run.conclusion!=="success"){status="failed";percent=100;}
+          else status="building"; }
+      }
+    }catch{}
+    return json(env,{ok:status!=="failed",buildId:id,status,percent,
+      appName:rec?rec.appName:undefined});
+  }
+  if(path==="/v1/me" && request.method==="GET"){
+    const auth=await botAuth(request,env,url.searchParams.get("userId"));
+    if(!auth) return json(env,{ok:false,error:"X-Api-Key ঠিক নেই"},401);
+    let used=0;
+    if(env.RATE_LIMIT_KV) used=Number(await env.RATE_LIMIT_KV.get(`apk:${dhakaDateKey(new Date())}:${auth.userId}`))||0;
+    return json(env,{ok:true,userId:auth.userId,apkLimitPerDay:auth.limit,apkUsedToday:used,
+      remaining:Math.max(0,auth.limit-used),limitReset:"Asia/Dhaka 3pm"});
+  }
+  return json(env,{ok:false,error:"এই API ঠিকানা নেই",
+    endpoints:["POST /v1/apk/build","GET /v1/apk/status?id=","GET /v1/apk/download?id=","GET /v1/me","POST /v1/keys (admin)"]},404);
+}
+
+
 function corsHeaders(env) {
   return {
     // Android app-এর জন্য CORS লাগে না। Browser থেকে test করতে চাইলে
     // wrangler.toml-এ ALLOWED_ORIGIN বদলে নিজের site বসানো যাবে।
     "access-control-allow-origin": env.ALLOWED_ORIGIN || "*",
     "access-control-allow-methods": "GET, POST, OPTIONS",
-    "access-control-allow-headers": "content-type, x-app-token, x-user-id",
+    "access-control-allow-headers": "content-type, x-app-token, x-user-id, x-api-key, authorization",
     "access-control-expose-headers": "x-model-used, x-ratelimit-limit, x-ratelimit-remaining",
     "access-control-max-age": "86400",
   };
