@@ -163,6 +163,7 @@ public class BrowserTool {
     private Callback pendingLoad;
     private int loadToken;
     private boolean pageLoading;
+    private boolean mediaTask; // playing media = website task running
     private LinearLayout panel;
     private FrameLayout panelWrap;
     private Button modeBtn;
@@ -262,12 +263,14 @@ public class BrowserTool {
         public void run() { fitPage(); }
     };
     private long lastFitMs;
+    private boolean resizing;
+    private float lastScale=-1f;
     private void fitPageSoon() {
         // Throttle, don't debounce-cancel: page must track the drag live.
         long now = System.currentTimeMillis();
-        if (now - lastFitMs >= 40) { fitPage(); return; }
+        if (now - lastFitMs >= 16) { fitPage(); return; }
         handler.removeCallbacks(fitTick);
-        handler.postDelayed(fitTick, 45);
+        handler.postDelayed(fitTick, 17);
     }
     /** Re-apply after layout settles (resize end / fullscreen / restore). */
     private void fitPageSettled() {
@@ -289,20 +292,14 @@ public class BrowserTool {
         try{
             int screenPx = activity.getResources().getDisplayMetrics().widthPixels;
             ViewGroup.LayoutParams lp = panelWrap.getLayoutParams();
-            int panelPx = (lp != null && lp.width > 0) ? lp.width - dp(16)
-                    : (webWrap.getWidth() > 0 ? webWrap.getWidth() : screenPx);
-            if (fullscreen) panelPx = screenPx - dp(16);
-            // Desktop too: lay out at desktop width, scale whole page in.
+            // Exact measured web area (layout listener refits after every
+            // resize frame) so visual size == window size: no crop, no gap.
+            int panelPx = webWrap.getWidth() > 0 ? webWrap.getWidth()
+                    : ((lp != null && lp.width > 0) ? lp.width - dp(16) : screenPx - dp(16));
             int layoutW0 = desktopMode ? Math.max(screenPx, dp(980)) : screenPx;
             float scale = Math.max(0.08f, Math.min(1f, (float) panelPx / layoutW0));
-            // Web area height: panel height minus chrome (header/url/tools/
-            // tabs/status), measured once layout is known.
-            int panelH = (lp != null && lp.height > 0) ? lp.height
-                    : panelWrap.getHeight();
-            int chrome = dp(205);
-            if (panelWrap.getHeight() > 0 && webWrap.getHeight() > 0)
-                chrome = Math.max(dp(120), panelWrap.getHeight() - webWrap.getHeight());
-            int webAreaH = Math.max(dp(120), panelH - chrome);
+            int webAreaH = webWrap.getHeight() > 0 ? webWrap.getHeight()
+                    : Math.max(dp(120), ((lp != null && lp.height > 0) ? lp.height : panelWrap.getHeight()) - dp(205));
             int layoutW = layoutW0;
             int layoutH = Math.round(webAreaH / scale);
             for (WebView w : tabs) {
@@ -334,7 +331,8 @@ public class BrowserTool {
                 +"if(window.__chatmFitTimer){clearInterval(window.__chatmFitTimer);"
                 +"window.__chatmFitTimer=null;}"
                 +"}catch(e){}return 'ok';})()";
-            web.evaluateJavascript(js, null);
+            if (!resizing && Math.abs(scale-lastScale)>0.001f) web.evaluateJavascript(js, null);
+            lastScale=scale;
         }catch(Exception ignored){}
     }
     // Event-driven only: NO setInterval polling. The old 500ms timer
@@ -399,11 +397,20 @@ public class BrowserTool {
     }
     public String currentUrl(){ return web == null ? "" : (web.getUrl() == null ? "" : web.getUrl()); }
     /** Instant open from a one-line chat command: no AI round-trip. */
+    /** One website task running -> new tab; idle -> reuse current tab. */
+    private void prepareTabForTask(){
+        ensurePanel();
+        if(pageLoading || pendingLoad!=null || mediaTask || pendingAutoplay){
+            newTab(null); // previous task keeps running in its tab
+        }
+    }
     public void openInstant(String url, boolean play, String status){
+        prepareTabForTask();
         showPanel();
+        mediaTask=play;
         setUserControl(false);
         pendingAutoplay = play;
-        if(statusView != null && status != null) statusView.setText(status);
+        if(statusView != null && status != null) statusView.setText(ui(status));
         pageLoading = true;
         web.loadUrl(normalizeUrl(url));
     }
@@ -412,26 +419,28 @@ public class BrowserTool {
         showPanel();
         setUserControl(false);
         pendingAutoplay = true;
-        if(statusView != null) statusView.setText("▶ চালাচ্ছি…");
+        if(statusView != null) statusView.setText(ui("▶ চালাচ্ছি…"));
         try{ web.evaluateJavascript(AUTOPLAY_JS,null); }catch(Exception ignored){}
     }
     public void pauseCurrent(){
+        mediaTask=false; pendingAutoplay=false;
         try{ web.evaluateJavascript(
             "window.__chatmAllowPause=true;window.__chatmWasPlaying=false;"
             +"document.querySelectorAll('video,audio').forEach(function(v){v.pause();});'ok'",
             null); }catch(Exception ignored){}
-        if(statusView != null) statusView.setText("⏸️ থামানো হয়েছে");
+        if(statusView != null) statusView.setText(ui("⏸️ থামানো হয়েছে"));
     }
     /** Open a login page and try: user gets touch control at once (only
      *  they can type password/OTP/CAPTCHA); probe reports the real state:
      *  logged_in / password / captcha / qr / unknown. */
     public void openLogin(final String site, String url, final LoginListener listener){
+        prepareTabForTask();
         showPanel();
         pendingAutoplay = false;
         pageLoading = true;
         web.loadUrl(normalizeUrl(url));
         setUserControl(true);
-        if(statusView != null) statusView.setText("🔐 " + site + " login — password তুমি নিজে দাও");
+        if(statusView != null) statusView.setText(ui("🔐 " + site + " login — password আপনি নিজে দিন"));
         final int token = ++loginToken;
         final int[] tries = {0};
         final Runnable[] probe = new Runnable[1];
@@ -475,7 +484,9 @@ public class BrowserTool {
     /** Auto-open YouTube search (or home) and optionally play first result.
      *  Called directly from chat intent detection - no manual step. */
     public void openYouTube(String query, boolean play){
+        prepareTabForTask();
         showPanel();
+        mediaTask=play;
         setUserControl(false);
         pendingAutoplay = play;
         String url;
@@ -485,12 +496,13 @@ public class BrowserTool {
                     + java.net.URLEncoder.encode(query.trim(), "UTF-8"); }
             catch(Exception e){ url = "https://www.youtube.com/"; }
         }
-        if(statusView != null) statusView.setText("▶ YouTube খুলছে…");
+        if(statusView != null) statusView.setText(ui("▶ YouTube খুলছে…"));
         pageLoading = true;
         web.loadUrl(url);
     }
     /** Auto-open any URL/search from chat intent detection. */
     public void openAutoUrl(String url){
+        prepareTabForTask();
         showPanel();
         setUserControl(false);
         pendingAutoplay = url != null && url.contains("youtube.com/watch");
@@ -514,21 +526,26 @@ public class BrowserTool {
             web.loadDataWithBaseURL(null,
                     "<html><body style='background:#120E2A;color:#F1EFFF;"
                     + "font-family:sans-serif;padding:24px'>"
-                    + "<h3>🌐 Browser</h3><p>AI-কে বলো কোন website খুলতে হবে।</p>"
+                    + "<h3>🌐 " + ui("Browser") + "</h3>"
                     + "</body></html>", "text/html", "UTF-8", null);
         }
     }
 
+    private String ui(String s) {
+        boolean en = !"bn".equals(activity.getSharedPreferences("chatm", android.content.Context.MODE_PRIVATE)
+                .getString("app_language", "en"));
+        return Lang.ui(s, en);
+    }
     private TextView label(String s, int sp, int color, boolean bold) {
         TextView t = new TextView(activity);
-        t.setText(s); t.setTextSize(sp); t.setTextColor(color);
+        t.setText(ui(s)); t.setTextSize(sp); t.setTextColor(color);
         if (bold) t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         return t;
     }
 
     private Button smallBtn(String s) {
         Button b = new Button(activity);
-        b.setText(s); b.setTextColor(Color.WHITE); b.setTextSize(14);
+        b.setText(ui(s)); b.setTextColor(Color.WHITE); b.setTextSize(14);
         b.setAllCaps(false); b.setMinHeight(0); b.setMinimumHeight(0);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(ALT); bg.setCornerRadius(dp(12)); bg.setStroke(dp(1), STROKE);
@@ -537,6 +554,18 @@ public class BrowserTool {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(dp(2), 0, dp(2), 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    // Small side icons (manual/fullscreen/minimize/close): compact, no clutter.
+    private Button tinyBtn(String s) {
+        Button b = smallBtn(s);
+        b.setTextSize(12);
+        b.setPadding(dp(2), dp(1), dp(2), dp(1));
+        b.setAlpha(0.9f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        lp.setMargins(dp(1), 0, dp(1), 0);
         b.setLayoutParams(lp);
         return b;
     }
@@ -568,20 +597,20 @@ public class BrowserTool {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         head.addView(title);
         makeDraggable(head);
-        modeBtn = smallBtn("✋ আমি control নেব");
+        modeBtn = tinyBtn("✋");
         modeBtn.setOnClickListener(new View.OnClickListener(){
             public void onClick(View v){ setUserControl(!userControl); }});
         head.addView(modeBtn);
-        fullBtn = smallBtn("⛶");
+        fullBtn = tinyBtn("⛶");
         fullBtn.setOnClickListener(new View.OnClickListener(){
             public void onClick(View v){ toggleFullscreen(); }});
         head.addView(fullBtn);
-        Button hide = smallBtn("—");
+        Button hide = tinyBtn("—");
         hide.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { minimize(); }
         });
         head.addView(hide);
-        Button close = smallBtn("✕");
+        Button close = tinyBtn("✕");
         close.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { closePanel(); }
         });
@@ -590,7 +619,7 @@ public class BrowserTool {
 
         urlView = new EditText(activity);
         urlView.setTextSize(12); urlView.setTextColor(LIGHT); urlView.setHintTextColor(HINT);
-        urlView.setHint("URL বা search লিখো…"); urlView.setSingleLine(true);
+        urlView.setHint(ui("URL বা search লিখুন…")); urlView.setSingleLine(true);
         urlView.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
         GradientDrawable abg=new GradientDrawable(); abg.setColor(ALT); abg.setCornerRadius(dp(14)); abg.setStroke(dp(1),STROKE);
         urlView.setBackground(abg); urlView.setPadding(dp(10),dp(6),dp(10),dp(6));
@@ -724,7 +753,7 @@ public class BrowserTool {
         webWrap.addView(web); panel.addView(webWrap);
         tabs.add(web); activeTab=0; refreshTabBar();
 
-        statusView = label("🤖 Auto — AI নিজে browse করছে", 12, HINT, false);
+        statusView = label("", 12, HINT, false);
         statusView.setSingleLine(true);
         statusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         statusView.setPadding(dp(4), dp(5), dp(4), 0);
@@ -749,16 +778,47 @@ public class BrowserTool {
             }
         });
         panelWrap.addView(panel);
-        TextView grip = label("⤡", 18, HINT, true);
-        grip.setGravity(Gravity.CENTER);
-        GradientDrawable gbg = new GradientDrawable();
-        gbg.setColor(ALT); gbg.setCornerRadius(dp(10)); gbg.setStroke(dp(1), STROKE);
-        grip.setBackground(gbg);
-        FrameLayout.LayoutParams glp = new FrameLayout.LayoutParams(dp(34), dp(34),
-                Gravity.BOTTOM|Gravity.END);
-        grip.setLayoutParams(glp);
-        makeResizable(grip);
-        panelWrap.addView(grip);
+        // Corner-drag grips (bottom-right + bottom-left), small professional.
+        for (int corner = 0; corner < 2; corner++) {
+            TextView grip = label("⤡", 16, LIGHT, true);
+            grip.setGravity(Gravity.CENTER);
+            if (corner == 1) grip.setScaleX(-1f);
+            GradientDrawable gbg = new GradientDrawable();
+            gbg.setColor(0xE64C1D95); gbg.setCornerRadius(dp(12));
+            gbg.setStroke(dp(1), STROKE);
+            grip.setBackground(gbg); grip.setElevation(dp(6));
+            FrameLayout.LayoutParams glp = new FrameLayout.LayoutParams(dp(38), dp(38),
+                    Gravity.BOTTOM | (corner == 0 ? Gravity.END : Gravity.START));
+            glp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            grip.setLayoutParams(glp);
+            makeResizable(grip, corner == 1);
+            panelWrap.addView(grip);
+        }
+        // Small +/- resize card, proportional step, no extra text.
+        LinearLayout step = new LinearLayout(activity);
+        step.setOrientation(LinearLayout.HORIZONTAL);
+        step.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable sbg = new GradientDrawable();
+        sbg.setColor(0xE6262052); sbg.setCornerRadius(dp(16));
+        sbg.setStroke(dp(1), STROKE);
+        step.setBackground(sbg); step.setElevation(dp(6));
+        step.setPadding(dp(2), dp(1), dp(2), dp(1));
+        for (int i = 0; i < 2; i++) {
+            final float f = i == 0 ? 0.85f : 1.18f;
+            TextView b = label(i == 0 ? "−" : "＋", 15, Color.WHITE, true);
+            b.setGravity(Gravity.CENTER);
+            b.setLayoutParams(new LinearLayout.LayoutParams(dp(30), dp(28)));
+            b.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { stepResize(f); }
+            });
+            step.addView(b);
+        }
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        slp.setMargins(dp(4), dp(4), dp(4), dp(6));
+        step.setLayoutParams(slp);
+        panelWrap.addView(step);
         overlay.addView(panelWrap);
         bubble = label("🌐", 24, LIGHT, true);
         bubble.setGravity(Gravity.CENTER);
@@ -792,7 +852,7 @@ public class BrowserTool {
         bubbleWrap.setVisibility(View.GONE);
         makeBubbleDraggable(bubbleWrap);
         overlay.addView(bubbleWrap);
-        closeZone = label("✕  Browser বন্ধ", 15, LIGHT, true);
+        closeZone = label("✕", 18, LIGHT, true);
         closeZone.setGravity(Gravity.CENTER);
         GradientDrawable czbg=new GradientDrawable();
         czbg.setColor(0xCCDC2626); czbg.setCornerRadius(dp(28)); czbg.setStroke(dp(2),0xFFFFFFFF);
@@ -810,25 +870,44 @@ public class BrowserTool {
 
     private void refreshTabBar(){
         if(tabBar==null) return; tabBar.removeAllViews();
+        tabBar.setPadding(dp(4),dp(3),dp(4),dp(3));
         for(int i=0;i<tabs.size();i++){
             final int idx=i; WebView w=tabs.get(i);
             String t=w.getTitle(); if(t==null||t.isEmpty()) t="Tab "+(i+1);
-            if(t.length()>12) t=t.substring(0,12)+"…";
+            if(t.length()>10) t=t.substring(0,10)+"…";
             LinearLayout chip=new LinearLayout(activity);
             chip.setOrientation(LinearLayout.HORIZONTAL);
             chip.setGravity(Gravity.CENTER_VERTICAL);
-            Button b=smallBtn((i==activeTab?"● ":"")+t);
+            GradientDrawable cbg=new GradientDrawable();
+            cbg.setColor(i==activeTab?0xFF4C1D95:0xFF262052);
+            cbg.setCornerRadius(dp(14)); cbg.setStroke(dp(1),0xFF5B4CAD);
+            chip.setBackground(cbg); chip.setElevation(dp(2));
+            chip.setPadding(dp(8),dp(2),dp(3),dp(2));
+            LinearLayout.LayoutParams clp=new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,dp(30));
+            clp.setMargins(dp(2),0,dp(2),0); chip.setLayoutParams(clp);
+            android.widget.TextView b=new android.widget.TextView(activity);
+            b.setText((i==activeTab?"● ":"")+t);
+            b.setTextColor(Color.WHITE); b.setTextSize(12);
             b.setOnClickListener(new View.OnClickListener(){public void onClick(View v){switchTab(idx);}});
             chip.addView(b);
-            Button x=smallBtn("✕");
-            x.setTextColor(0xFFFCA5A5);
-            x.setPadding(dp(7),dp(5),dp(7),dp(5));
+            android.widget.TextView x=new android.widget.TextView(activity);
+            x.setText("−"); x.setTextColor(0xFFFCA5A5); x.setTextSize(15);
+            x.setGravity(Gravity.CENTER);
+            x.setLayoutParams(new LinearLayout.LayoutParams(dp(24),dp(24)));
             x.setOnClickListener(new View.OnClickListener(){
                 public void onClick(View v){ closeTab(idx); }});
             chip.addView(x);
             tabBar.addView(chip);
         }
-        Button add=smallBtn("＋ Tab");
+        android.widget.TextView add=new android.widget.TextView(activity);
+        add.setText("＋"); add.setTextColor(Color.WHITE); add.setTextSize(15);
+        add.setGravity(Gravity.CENTER);
+        GradientDrawable abg=new GradientDrawable(); abg.setShape(GradientDrawable.OVAL);
+        abg.setColor(0xFF7C3AED); abg.setStroke(dp(1),0xFF5B4CAD);
+        add.setBackground(abg); add.setElevation(dp(2));
+        LinearLayout.LayoutParams alp=new LinearLayout.LayoutParams(dp(30),dp(30));
+        alp.setMargins(dp(3),0,dp(3),0); add.setLayoutParams(alp);
         add.setOnClickListener(new View.OnClickListener(){public void onClick(View v){newTab(null);}});
         tabBar.addView(add);
     }
@@ -884,7 +963,7 @@ public class BrowserTool {
         ensurePanel();
         WebView w=makeWebView(); tabs.add(w); switchTab(tabs.size()-1);
         if(url!=null&&!url.isEmpty()){ pageLoading=true; w.loadUrl(normalizeUrl(url)); }
-        else w.loadDataWithBaseURL(null,"<html><body style='background:#120E2A;color:#F1EFFF;font-family:sans-serif;padding:24px'><h3>🌐 নতুন Tab</h3><p>উপরে URL/search লিখো, বা AI-কে বলো।</p></body></html>","text/html","UTF-8",null);
+        else w.loadDataWithBaseURL(null,"<html><body style='background:#120E2A;color:#F1EFFF;font-family:sans-serif;padding:24px'><h3>🌐 নতুন Tab</h3><p>উপরে URL/search লিখুন, বা AI-কে বলুন।</p></body></html>","text/html","UTF-8",null);
     }
     private void switchTab(int idx){
         if(idx<0||idx>=tabs.size()) return;
@@ -904,6 +983,43 @@ public class BrowserTool {
         fitPageSoon();
         if(urlView!=null) urlView.setText(web.getUrl()==null?"":web.getUrl());
         refreshTabBar();
+    }
+    /** Voice/chat command: switch tab automatically (next/prev/number/title). */
+    public String switchTabByCommand(String cmd){
+        ensurePanel(); showPanel();
+        if(tabs.isEmpty()) return "Browser-এ কোনো tab নেই।";
+        String m=cmd==null?"":cmd.toLowerCase(java.util.Locale.US);
+        int target=-1;
+        if(m.contains("next")||m.contains("পরের")||m.contains("porer")||m.contains("change")||m.contains("বদল")||m.contains("bodla")||m.contains("switch"))
+            target=(activeTab+1)%tabs.size();
+        if(m.contains("previous")||m.contains("prev")||m.contains("আগের")||m.contains("ager")||m.contains("back tab"))
+            target=(activeTab-1+tabs.size())%tabs.size();
+        // number: tab 2 / ২ নম্বর / second tab
+        String digits=m.replaceAll("[^0-9]"," ").trim();
+        if(!digits.isEmpty()){
+            try{ int n=Integer.parseInt(digits.split("\\s+")[0]);
+                 if(n>=1&&n<=tabs.size()) target=n-1; }catch(Exception ignored){}
+        }
+        String[] bnNum={"১","২","৩","৪","৫","৬","৭","৮","৯"};
+        for(int i=0;i<bnNum.length&&i<tabs.size();i++)
+            if(m.contains(bnNum[i])) target=i;
+        String[] words={"first","second","third","fourth","fifth"};
+        for(int i=0;i<words.length&&i<tabs.size();i++)
+            if(m.contains(words[i])) target=i;
+        // title/url keyword match wins (e.g. "youtube tab-e jao")
+        for(int i=0;i<tabs.size();i++){
+            String t=tabs.get(i).getTitle(); String u=tabs.get(i).getUrl();
+            String hay=((t==null?"":t)+" "+(u==null?"":u)).toLowerCase(java.util.Locale.US);
+            for(String tok:m.split("\\s+")){
+                if(tok.length()>=4 && hay.contains(tok)
+                   && !tok.equals("tab") && !tok.contains("ট্যাব")) target=i;
+            }
+        }
+        if(target<0) target=(activeTab+1)%tabs.size();
+        switchTab(target);
+        String t=tabs.get(target).getTitle();
+        return "🌐 Tab "+(target+1)+"/"+tabs.size()
+            +(t==null||t.isEmpty()?"":" — "+t);
     }
     private void closeTab(int idx){
         if(tabs.size()<=1){ closePanel(); return; }
@@ -933,21 +1049,21 @@ public class BrowserTool {
         web.reload();
     }
     private void findInPage(){
-        final EditText in=new EditText(activity); in.setHint("খুঁজো…");
+        final EditText in=new EditText(activity); in.setHint(ui("খুঁজো…"));
         new AlertDialog.Builder(activity).setTitle("🔍 Page-এ খুঁজো").setView(in)
-          .setPositiveButton("খুঁজো",new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){
+          .setPositiveButton(ui("খুঁজো"),new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){
               web.setFindListener(new WebView.FindListener(){public void onFindResultReceived(int active,int total,boolean done){
                   if(done) Toast.makeText(activity,total+"টা পাওয়া গেছে",Toast.LENGTH_SHORT).show(); }});
               web.findAllAsync(in.getText().toString()); }})
-          .setNeutralButton("পরেরটা",new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){web.findNext(true);}})
-          .setNegativeButton("বন্ধ",null).show();
+          .setNeutralButton(ui("পরেরটা"),new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){web.findNext(true);}})
+          .setNegativeButton(ui("বন্ধ"),null).show();
     }
     private void showVisited(){
         if(visited.isEmpty()){ Toast.makeText(activity,"History নেই",Toast.LENGTH_SHORT).show(); return; }
         final String[] items=visited.toArray(new String[0]);
         new AlertDialog.Builder(activity).setTitle("🕘 History")
           .setItems(items,new DialogInterface.OnClickListener(){public void onClick(DialogInterface d,int w){ setUserControl(false); web.loadUrl(items[w]); }})
-          .setNegativeButton("বন্ধ",null).show();
+          .setNegativeButton(ui("বন্ধ"),null).show();
     }
     private void startDownload(String url,String ua,String cd,String mime){
         try{
@@ -1007,10 +1123,8 @@ public class BrowserTool {
     }
     private void setUserControl(boolean user){
         userControl=user;
-        if(modeBtn!=null) modeBtn.setText(user?"🤖 Auto":"✋ আমি control নেব");
-        if(statusView!=null) statusView.setText(user
-            ?"✋ তুমি control-এ আছো — AI থেমে আছে"
-            :"🤖 Auto — AI নিজে browse করছে");
+        if(modeBtn!=null) modeBtn.setText(user?"🤖":"✋");
+        if(statusView!=null) statusView.setText(ui(""));
     }
     private void toggleFullscreen(){
         if(panelWrap==null) return;
@@ -1054,26 +1168,45 @@ public class BrowserTool {
                 return true;
             }});
     }
-    private void makeResizable(View grip){
+    private void stepResize(float f){
+        if(fullscreen||panelWrap==null) return;
+        FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)panelWrap.getLayoutParams();
+        int sw=activity.getResources().getDisplayMetrics().widthPixels;
+        int sh=activity.getResources().getDisplayMetrics().heightPixels;
+        lp.gravity=Gravity.TOP|Gravity.START;
+        lp.leftMargin=panelWrap.getLeft(); lp.topMargin=panelWrap.getTop(); lp.rightMargin=0;
+        lp.width=Math.max(dp(180),Math.min(sw-lp.leftMargin,Math.round(panelWrap.getWidth()*f)));
+        lp.height=Math.max(dp(200),Math.min(sh-lp.topMargin,Math.round(panelWrap.getHeight()*f)));
+        panelWrap.setLayoutParams(lp); fitPageSettled();
+    }
+    private void makeResizable(View grip, final boolean leftCorner){
         grip.setOnTouchListener(new View.OnTouchListener(){
-            float dx,dy; int startW,startH;
+            float dx,dy; int startW,startH,startX;
             public boolean onTouch(View v, MotionEvent e){
                 if(fullscreen||panelWrap==null) return false;
                 FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)panelWrap.getLayoutParams();
                 if(e.getAction()==MotionEvent.ACTION_DOWN){
+                    resizing=true;
                     dx=e.getRawX(); dy=e.getRawY(); startW=panelWrap.getWidth(); startH=panelWrap.getHeight();
                     lp.gravity=Gravity.TOP|Gravity.START;
-                    lp.leftMargin=panelWrap.getLeft(); lp.topMargin=panelWrap.getTop(); lp.rightMargin=0;
-                    return true;
+                    startX=panelWrap.getLeft();
+                    lp.leftMargin=startX; lp.topMargin=panelWrap.getTop(); lp.rightMargin=0;
+                    panelWrap.setLayoutParams(lp); return true;
                 } else if(e.getAction()==MotionEvent.ACTION_MOVE){
                     int sw=activity.getResources().getDisplayMetrics().widthPixels;
                     int sh=activity.getResources().getDisplayMetrics().heightPixels;
-                    lp.width=Math.max(dp(220),Math.min(sw-lp.leftMargin,startW+(int)(e.getRawX()-dx)));
-                    lp.height=Math.max(dp(240),Math.min(sh-lp.topMargin,startH+(int)(e.getRawY()-dy)));
+                    int ddx=(int)(e.getRawX()-dx);
+                    if(leftCorner){
+                        int w=Math.max(dp(180),Math.min(startX+startW,startW-ddx));
+                        lp.width=w; lp.leftMargin=startX+startW-w;
+                    } else {
+                        lp.width=Math.max(dp(180),Math.min(sw-lp.leftMargin,startW+ddx));
+                    }
+                    lp.height=Math.max(dp(200),Math.min(sh-lp.topMargin,startH+(int)(e.getRawY()-dy)));
                     panelWrap.setLayoutParams(lp); fitPageSoon(); return true;
                 } else if(e.getAction()==MotionEvent.ACTION_UP
                         || e.getAction()==MotionEvent.ACTION_CANCEL){
-                    fitPageSettled(); return true;
+                    resizing=false; lastScale=-1f; fitPageSettled(); return true;
                 }
                 return true;
             }});
@@ -1221,20 +1354,25 @@ public class BrowserTool {
                 // User asked AI in chat to act/search: switch back to Auto
                 // and do it, instead of refusing while in manual control.
                 setUserControl(false);
-                statusView.setText("🤖 Auto — AI নিজে browse করছে");
+                statusView.setText(ui(""));
             }
-            if ("browser_new_tab".equals(name)) {
+            if ("browser_switch_tab".equals(name)) {
+                String r=switchTabByCommand(args.optString("command","next tab"));
+                JSONObject o=new JSONObject(); o.put("status","success"); o.put("tab",r);
+                cb.done(o);
+            } else if ("browser_new_tab".equals(name)) {
                 newTab(args.optString("url",""));
                 waitLoadThen(cb, 15000);
             } else if ("browser_forward".equals(name)) {
                 if (web.canGoForward()) { pageLoading=true; web.goForward(); waitLoadThen(cb,10000); }
                 else snapshot(cb);
             } else if ("browser_open".equals(name)) {
+                prepareTabForTask();
                 String url = normalizeUrl(args.optString("url", ""));
                 if (!(url.startsWith("https://") || url.startsWith("http://"))) {
                     cb.done(err("শুধু http/https link খোলা যাবে")); return;
                 }
-                statusView.setText("খুলছে…");
+                statusView.setText(ui("খুলছে…"));
                 pendingAutoplay = url.contains("youtube.com/watch")
                         || url.contains("youtu.be/");
                 pageLoading = true;
@@ -1273,7 +1411,7 @@ public class BrowserTool {
                 if (gen != generation) return;
                 JSONObject r = parseJs(value);
                 if (r != null && r.optBoolean("needsUser", false)) {
-                    setUserControl(true); statusView.setText("⚠️ তুমি নিজে করো — login / CAPTCHA / password");
+                    setUserControl(true); statusView.setText(ui("⚠️ আপনি নিজে করুন — login / CAPTCHA / password"));
                     r = wrap(r);
                     cb.done(r); return;
                 }
@@ -1351,7 +1489,7 @@ public class BrowserTool {
             + "if(t===q){el=all[i];break;}}"
             + "if(!el)for(var i=0;i<all.length;i++){var t=((all[i].innerText||all[i].value||all[i].getAttribute('aria-label')||'')+'').trim().toLowerCase();"
             + "if(t.indexOf(q)>=0){el=all[i];break;}}}"
-            + "if(!el) return JSON.stringify({status:'error',error:'Element পাওয়া যায়নি — browser_read দিয়ে index দেখো'});"
+            + "if(!el) return JSON.stringify({status:'error',error:'Element পাওয়া যায়নি — browser_read দিয়ে index দেখুন'});"
             + "el.scrollIntoView({block:'center'});"
             + (submit
                 ? "var f=el.closest?el.closest('form'):null;"
@@ -1375,7 +1513,7 @@ public class BrowserTool {
             + "for(var i=0;i<all.length;i++){var a=all[i];"
             + "var hint=((a.placeholder||'')+' '+(a.name||'')+' '+(a.id||'')+' '+(a.getAttribute('aria-label')||'')).toLowerCase();"
             + "if(!q||hint.indexOf(q)>=0){el=a;break;}}}"
-            + "if(!el) return JSON.stringify({status:'error',error:'Input পাওয়া যায়নি — browser_read দিয়ে index দেখো'});"
+            + "if(!el) return JSON.stringify({status:'error',error:'Input পাওয়া যায়নি — browser_read দিয়ে index দেখুন'});"
             + "if((el.type||'').toLowerCase()==='password')"
             + "return JSON.stringify({needsUser:true,message:'Password field: user must type it manually in the browser panel. Never ask for the password in chat.'});"
             + "el.scrollIntoView({block:'center'});el.focus();"
@@ -1443,6 +1581,8 @@ public class BrowserTool {
             props(new String[][]{}, new String[]{})));
         d.put(decl("browser_new_tab", "Open a new browser tab, optionally with URL. Tabs are visible to user; long-press tab chip closes it.",
             props(new String[][]{{"url", "string", "Optional URL"}}, new String[]{})));
+        d.put(decl("browser_switch_tab", "Switch to another browser tab automatically when user asks by voice/chat: next, previous, tab number, or site name.",
+            props(new String[][]{{"command", "string", "e.g. next tab, previous tab, tab 2, youtube tab"}}, new String[]{})));
         d.put(decl("browser_forward", "Go forward in browser history, then read page.",
             props(new String[][]{}, new String[]{})));
         d.put(decl("browser_close", "Close/hide the browser panel.",

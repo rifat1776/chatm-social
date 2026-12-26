@@ -120,7 +120,7 @@ public class UpdateChecker {
                                                 + " আছে, কিন্তু APK পাওয়া যায়নি");
                             } else {
                                 cb.onResult(false, fLatest, "",
-                                        "✅ তুমি latest version-এ আছো (v"
+                                        "✅ আপনি latest version-এ আছো (v"
                                                 + current + ")");
                             }
                         }
@@ -129,7 +129,7 @@ public class UpdateChecker {
                     activity.runOnUiThread(new Runnable() {
                         public void run() {
                             cb.onResult(false, "", "",
-                                    "❌ Update check হয়নি — internet দেখো");
+                                    "❌ Update check হয়নি — internet দেখুন");
                         }
                     });
                 }
@@ -155,7 +155,7 @@ public class UpdateChecker {
                 activity.startActivity(intent);
             } catch (Exception ignored) { }
             cb.onResult(false, version, apkUrl,
-                    "আগে \"Install unknown apps\" allow করো, তারপর আবার চাপ দাও");
+                    "আগে \"Install unknown apps\" allow করুন, তারপর আবার চাপ দিন");
             return;
         }
         final String fileName = "ChatM-Social-v" + version + ".apk";
@@ -246,10 +246,10 @@ public class UpdateChecker {
                     cb.onProgress(100, outFile.length(), outFile.length());
                     installApk(activity, outFile);
                     cb.onResult(true, version, apkUrl,
-                            "📦 Download শেষ (100%) — Install চাপ দাও");
+                            "📦 Download শেষ (100%) — Install চাপ দিন");
                 } else {
                     cb.onResult(false, version, apkUrl,
-                            "❌ Download হয়নি — আবার try করো");
+                            "❌ Download হয়নি — আবার try করুন");
                 }
             }
         };

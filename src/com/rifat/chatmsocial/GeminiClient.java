@@ -53,6 +53,7 @@ public class GeminiClient {
     public boolean jsonMode = false;
     /** Model that actually answered the last successful call. */
     public String lastModelUsed = "";
+    public static String userId = "";
 
     public GeminiClient(String model) {
         this(model, "");
@@ -116,7 +117,7 @@ public class GeminiClient {
     /** Clamp thinkingLevel to what the model accepts; null = omit. */
     static String clampThinking(String model, String level) {
         if (level == null || level.isEmpty() || "default".equalsIgnoreCase(level)) {
-            level = "low"; // fast by default in chat
+            level = "minimal"; // no thinking delay
         }
         level = level.toLowerCase();
         if ("minimal".equals(level) && !supportsMinimal(model)) return "low";
@@ -143,7 +144,6 @@ public class GeminiClient {
         JSONObject think = new JSONObject();
         // Clamp to levels every chain model accepts (minimal/xhigh are not).
         String lvl = clampThinking(model, thinkingLevel);
-        if ("minimal".equals(lvl)) lvl = "low";
         if ("xhigh".equals(lvl)) lvl = "high";
         think.put("thinkingLevel", lvl);
         gen.put("thinkingConfig", think);
@@ -322,6 +322,7 @@ public class GeminiClient {
         conn.setRequestProperty("Accept", stream ? "text/event-stream" : "application/json");
         conn.setRequestProperty("Connection", "keep-alive");
         conn.setRequestProperty("X-App-Token", ServerToken.value());
+        if (!userId.isEmpty()) conn.setRequestProperty("X-User-Id", userId);
         return conn;
     }
 
@@ -333,6 +334,7 @@ public class GeminiClient {
                         ? AUTO_CHAIN[0] : lastWorking) : selected;
         JSONObject body = new JSONObject();
         body.put("model", selected);
+        if (!userId.isEmpty()) body.put("userId", userId);
         body.put("stream", stream);
         body.put("request", buildRequest(shapeModel, contents, systemInstruction,
                 tools, thinkingLevel));
@@ -539,6 +541,7 @@ public class GeminiClient {
             conn.setReadTimeout(120000);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("X-App-Token", ServerToken.value());
+            if (!userId.isEmpty()) conn.setRequestProperty("X-User-Id", userId);
             JSONObject body = new JSONObject();
             body.put("prompt", prompt);
             body.put("steps", 4);

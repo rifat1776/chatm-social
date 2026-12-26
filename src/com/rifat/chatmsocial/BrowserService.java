@@ -75,7 +75,7 @@ public class BrowserService extends Service {
                 ? new Notification.Builder(this, channelId)
                 : new Notification.Builder(this);
         b.setContentTitle("🌐 Browser চলছে")
-                .setContentText("গান/video background-এ চলবে — ফিরতে tap করো")
+                .setContentText("গান/video background-এ চলবে — ফিরতে tap করুন")
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .setContentIntent(pi).setOngoing(true)
                 .setVisibility(Notification.VISIBILITY_PUBLIC);

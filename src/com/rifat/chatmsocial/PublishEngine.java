@@ -319,7 +319,7 @@ public class PublishEngine {
         if (size > MAX_BASE64_BYTES) {
             throw new MediaUnsupportedException(
                     "ফাইলটা অনেক বড় (" + (size / (1024 * 1024)) + " MB) — "
-                    + "MCP দিয়ে পাঠাতে 25 MB-এর নিচে রাখো।");
+                    + "MCP দিয়ে পাঠাতে 25 MB-এর নিচে রাখুন।");
         }
         InputStream in = context.getContentResolver().openInputStream(Uri.parse(uriStr));
         if (in == null) throw new Exception("মিডিয়া ফাইলটা পড়া গেল না");
@@ -333,7 +333,7 @@ public class PublishEngine {
             if (out.size() > MAX_BASE64_BYTES) {
                 in.close();
                 throw new MediaUnsupportedException(
-                        "ফাইলটা অনেক বড় — MCP দিয়ে পাঠাতে 25 MB-এর নিচে রাখো।");
+                        "ফাইলটা অনেক বড় — MCP দিয়ে পাঠাতে 25 MB-এর নিচে রাখুন।");
             }
         }
         in.close();
@@ -431,7 +431,7 @@ public class PublishEngine {
 
     /** Short human message only: never raw JSON / requestId. */
     public static String humanError(String raw) {
-        if (raw == null) return "Publish হয়নি, আবার চেষ্টা করো";
+        if (raw == null) return "Publish হয়নি, আবার চেষ্টা করুন";
         String m = raw;
         // pull "message":"..." out of embedded JSON if present
         java.util.regex.Matcher mm = Pattern.compile(
@@ -441,21 +441,21 @@ public class PublishEngine {
         if (low.contains("profileid") || low.contains("targets")
                 || low.contains("accountid") || low.contains("no account")
                 || low.contains("not connected")) {
-            return "Channel connect করা নেই — Rizamo-তে channel যোগ করো";
+            return "Channel connect করা নেই — Rizamo-তে channel যোগ করুন";
         }
         if (low.contains("405") || low.contains("media upload")) {
             return "Media upload হয়নি — server ফাইলটা নেয়নি";
         }
         if (low.contains("unauthorized") || low.contains("401")
                 || low.contains("403") || low.contains("token")) {
-            return "MCP login মেয়াদ শেষ — Settings থেকে আবার Connect করো";
+            return "MCP login মেয়াদ শেষ — Settings থেকে আবার Connect করুন";
         }
         // strip json braces / ids / tool prefixes
         m = m.replaceAll("\\{[^}]*\\}", " ").replaceAll("req_[A-Za-z0-9]+", " ")
              .replaceAll("^[A-Za-z_]+ error:\\s*", "").trim();
         if (m.length() > 140) m = m.substring(0, 140).trim() + "…";
         if (m.isEmpty() || m.startsWith("{") || m.startsWith("[")) {
-            return "Publish হয়নি, আবার চেষ্টা করো";
+            return "Publish হয়নি, আবার চেষ্টা করুন";
         }
         return m;
     }
@@ -562,7 +562,7 @@ public class PublishEngine {
                 || mime.equals("video/quicktime") || mime.equals("application/pdf"))
             return mime;
         throw new MediaUnsupportedException(
-                "এই ফাইল টাইপ (" + mime + ") Rizamo নেয় না — JPG/PNG/WebP ছবি বা MP4 ভিডিও দাও।");
+                "এই ফাইল টাইপ (" + mime + ") Rizamo নেয় না — JPG/PNG/WebP ছবি বা MP4 ভিডিও দিন।");
     }
 
     private long exactMediaSize(JSONObject post) throws Exception {
@@ -614,7 +614,7 @@ public class PublishEngine {
             }
             in.close();
             if (remaining > 0)
-                throw new Exception("ফাইলটা ছোট হয়ে গেছে — আবার বেছে নাও");
+                throw new Exception("ফাইলটা ছোট হয়ে গেছে — আবার বেছে নিন");
         }
         os.close();
         int code = conn.getResponseCode();
@@ -1518,7 +1518,7 @@ public class PublishEngine {
             }
             if (resolvedProfileId.isEmpty() || !anyAccount) {
                 throw new Exception(
-                        "Channel connect করা নেই — Rizamo-তে channel যোগ করো");
+                        "Channel connect করা নেই — Rizamo-তে channel যোগ করুন");
             }
         }
 
@@ -1551,7 +1551,7 @@ public class PublishEngine {
                                 "Media upload হয়নি — server ফাইলটা নেয়নি।"
                                 + (lastMediaError.isEmpty() ? ""
                                         : " (" + lastMediaError + ")")
-                                + " Settings-এ Upload debug log দেখো।");
+                                + " Settings-এ Upload debug log দেখুন।");
                     }
                 }
             }
@@ -1585,7 +1585,7 @@ public class PublishEngine {
                         String req = required.optString(i);
                         if (!args.has(req) || args.isNull(req)) {
                             throw new Exception("Channel connect করা নেই — "
-                                    + "Rizamo-তে channel যোগ করো");
+                                    + "Rizamo-তে channel যোগ করুন");
                         }
                     }
                 }

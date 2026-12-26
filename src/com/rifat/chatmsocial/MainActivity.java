@@ -47,6 +47,7 @@ import android.graphics.pdf.PdfDocument;
 import android.os.Environment;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.speech.tts.Voice;
 import android.graphics.Outline;
 import android.media.MediaMetadataRetriever;
 import android.provider.OpenableColumns;
@@ -59,6 +60,7 @@ import java.io.OutputStream;
 import android.view.ViewOutlineProvider;
 import android.util.Base64;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.window.OnBackInvokedCallback;
@@ -141,6 +143,7 @@ public class MainActivity extends Activity {
     private JSONArray conversations; // [{id,platform,title,updated,turns}]
     private String currentConvId = "";
     private String lastUserMsg = "";
+    private int ackRetryCount = 0; // bare "ok" reply auto-retry guard
     private FrameLayout chatDrawer;
     private BrowserTool browserTool;
     private LinearLayout chatList;
@@ -152,6 +155,7 @@ public class MainActivity extends Activity {
     private String pendingFileName = "";
     private String pendingFileText = null;
     private String pendingFileMime = "";
+    private byte[] pendingFileBytes = null;
     private TextToSpeech tts;
     private boolean ttsReady;
     private String queuedTtsText, queuedTtsName, queuedTtsCaption, queuedTtsHistKey;
@@ -217,6 +221,9 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(BG_DEEP);
         getWindow().setStatusBarColor(0xFF1B1240);
         prefs = getSharedPreferences("chatm", MODE_PRIVATE);
+        String _uid = prefs.getString("user_id", "");
+        if (_uid.isEmpty()) { _uid = java.util.UUID.randomUUID().toString(); prefs.edit().putString("user_id", _uid).apply(); }
+        GeminiClient.userId = _uid;
         if (!prefs.getBoolean("v12_migrated", false)) {
             prefs.edit().putString("gemini_model", "auto")
                     .putBoolean("v12_migrated", true).apply();
@@ -230,6 +237,9 @@ public class MainActivity extends Activity {
             ed.apply();
         }
         prefs.edit().remove("mcp_manual_token").apply(); // keys live in app/server, never typed
+        if (!prefs.getBoolean("default_en_v48", false)) {
+            prefs.edit().putBoolean("default_en_v48", true).putString("app_language", "en").apply();
+        }
         loadConversations();
         loadMcpToolsCache();
         // Pre-warm MCP tools cache in background so first chat is fast.
@@ -239,13 +249,15 @@ public class MainActivity extends Activity {
                 try{ refreshMcpData(); }catch(Exception ignored){}
             }}).start();
         }
-        PublishEngine.rescheduleAll(this);
         registerBackCallback();
         if (handleOAuthIntent(getIntent())) return;
         if (!prefs.getBoolean("welcome_seen", false)) showWelcome();
         else showHome();
-        // v4.3 AdMob: consent+preload quietly; NO ad on entry/home.
-        AdManager.get(this).prepare();
+        // Fast startup: ads/schedule work after first frame, not blocking UI.
+        mainHandler.postDelayed(new Runnable(){public void run(){
+            try{ PublishEngine.rescheduleAll(MainActivity.this); }catch(Exception ignored){}
+            try{ AdManager.get(MainActivity.this).prepare(); }catch(Exception ignored){}
+        }},1200);
     }
 
 
@@ -293,7 +305,7 @@ public class MainActivity extends Activity {
                 finish();
             } else {
                 lastHomeBackAt = now;
-                Toast.makeText(this, "আবার back চাপ দিলে app বন্ধ হবে",
+                Toast.makeText(this,ui( "আবার back চাপ দিলে app বন্ধ হবে"),
                         Toast.LENGTH_SHORT).show();
             }
         }
@@ -326,7 +338,7 @@ public class MainActivity extends Activity {
 
     private TextView text(String s, int sp, int color, boolean bold) {
         TextView t = new TextView(this);
-        t.setText(s);
+        t.setText(ui(s));
         int compactSp = sp >= 30 ? sp - 8 : sp >= 22 ? sp - 4 : sp >= 17 ? sp - 2 : sp;
         t.setTextSize(compactSp);
         t.setTextColor(color);
@@ -352,7 +364,7 @@ public class MainActivity extends Activity {
 
     private Button primaryButton(String label) {
         Button b = new Button(this);
-        b.setText(label);
+        b.setText(ui(label));
         b.setTextColor(Color.WHITE);
         b.setTextSize(15);
         b.setMinHeight(0);
@@ -378,7 +390,9 @@ public class MainActivity extends Activity {
         return et;
     }
 
-    private Spinner styleSpinner(Spinner sp, final String[] labels) {
+    private Spinner styleSpinner(Spinner sp, final String[] labelsIn) {
+        final String[] labels = new String[labelsIn.length];
+        for (int i = 0; i < labelsIn.length; i++) labels[i] = ui(labelsIn[i]);
         ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
                 android.R.layout.simple_spinner_item, labels) {
             public View getView(int pos, View convert, ViewGroup parent) {
@@ -420,7 +434,7 @@ public class MainActivity extends Activity {
 
     private Button lightButton(String label, int textColor) {
         Button b = new Button(this);
-        b.setText(label);
+        b.setText(ui(label));
         b.setTextColor(textColor);
         b.setTextSize(14);
         b.setMinHeight(0);
@@ -474,6 +488,34 @@ public class MainActivity extends Activity {
         return t;
     }
 
+    private boolean isEn(){return !"bn".equals(prefs.getString("app_language","en"));}
+    private String tr(String bn,String en){return isEn()?en:bn;}
+    private String ui(String s){return Lang.ui(s,isEn());}
+    private Locale dateLocale(){return isEn()?Locale.US:new Locale("bn","BD");}
+    private boolean forceGrounding=false;
+    private boolean liveCall=false;
+    // v4.8 floating call panel (no page/dialog): small draggable tab over app
+    private LinearLayout callPanel;
+    private TextView callStatusView, callTimerView, callVoiceView, callMuteBtn;
+    private View[] callWaveBars;
+    private boolean callMuted=false, callMinimized=false;
+    private long callStartMs=0;
+    private Runnable callTick;
+    private TextView callLiveBubble;   // partial speech shown instantly in chat
+    private GeminiLiveClient geminiLive;
+    private TextView liveUserBubble, liveModelBubble;
+    private final StringBuilder liveUserText = new StringBuilder();
+    private final StringBuilder liveModelText = new StringBuilder();
+    private boolean liveActionHandled=false;
+    private SpeechRecognizer liveRecognizer;
+    private boolean liveModelSpeaking=false;
+    private int liveRecErrors=0;
+    private String liveBrowserWorkPending="";
+    private boolean developerPhotoPending=false; // asked "want to see developer?"
+    private boolean livePendingPermission = false;
+    private int callSpokenLen=0;       // streamed reply chars already spoken
+    private int callUtterPending=0;
+    private boolean callReplyDone=false;
     private String appDisplayName() {
         String n = prefs.getString("custom_name", "");
         return (n == null || n.trim().isEmpty()) ? "ChatM Social" : n.trim();
@@ -558,13 +600,14 @@ public class MainActivity extends Activity {
         bar.addView(navTab("📊", "Analytics", "analytics".equals(active), new Runnable() {
             public void run() { showAnalytics(); }
         }));
-        bar.addView(navTab("👤", "প্রোফাইল", "profile".equals(active) || "settings".equals(active), new Runnable() {
+        bar.addView(navTab("👤", tr("প্রোফাইল","Profile"), "profile".equals(active) || "settings".equals(active), new Runnable() {
             public void run() { showProfile(); }
         }));
         return bar;
     }
 
-    private TextView navTab(String icon, String label, boolean active, final Runnable action) {
+    private TextView navTab(String icon, String labelIn, boolean active, final Runnable action) {
+        final String label = ui(labelIn);
         TextView t = text(icon + "\n" + label, 10, active ? LIGHT_TEXT : 0xB3C4BEE6, active);
         // Standard bottom-nav icon size (~24dp glyph), label stays small.
         android.text.SpannableString span =
@@ -625,7 +668,7 @@ public class MainActivity extends Activity {
         title.setPadding(0, dp(16), 0, dp(10));
         root.addView(title);
 
-        TextView sub = text("সব সোশ্যাল মিডিয়া এক জায়গায় —\nchat করে manage করো, লিখে বা voice দিয়ে।",
+        TextView sub = text("সব সোশ্যাল মিডিয়া এক জায়গায় —\nchat করে manage করুন, লিখে বা voice দিয়ে।",
                 17, 0xE6EDE9FF, false);
         sub.setGravity(Gravity.CENTER);
         root.addView(sub);
@@ -674,13 +717,14 @@ public class MainActivity extends Activity {
         header.addView(avatar);
         root.addView(header);
 
-        TextView sub = text("কোন প্ল্যাটফর্ম manage করবে? চাপ দিলেই chat খুলবে।",
+        TextView sub = text(tr("কোন প্ল্যাটফর্ম manage করবে? চাপ দিলেই chat খুলবে।","Which platform will you manage? Tap to open chat."),
                 15, 0xE6EDE9FF, false);
         sub.setPadding(0, dp(6), 0, dp(12));
         root.addView(sub);
         root.addView(dashboardStats());
         root.addView(quickActions());
 
+        root.addView(telegramJoinCard());
         // Chat card (v4.0): compact like platform cards, all kinds of chat.
         LinearLayout all = card();
         LinearLayout allRow = new LinearLayout(this);
@@ -702,7 +746,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         allMid.addView(text("Chat", 20, LIGHT_TEXT, true));
         allMid.addView(text("Image · PDF · Browser · SRT · TTS", 14, 0xFFB8B2D9, true));
-        allMid.addView(text("ছবি, PDF, browse করো — আরও অনেক কিছু", 13, 0xFFB8B2D9, false));
+        allMid.addView(text(tr("ছবি, PDF, browse করুন — আরও অনেক কিছু","Image, PDF, browse — and much more"), 13, 0xFFB8B2D9, false));
         allRow.addView(allMid);
         all.addView(allRow);
         all.setOnClickListener(new View.OnClickListener() {
@@ -713,7 +757,6 @@ public class MainActivity extends Activity {
             }
         });
         root.addView(all);
-        root.addView(telegramJoinCard());
 
         // Small MCP status line (Settings lives in the bottom tab, not in this list)
         boolean mcpOn = mcpConnected();
@@ -755,10 +798,10 @@ public class MainActivity extends Activity {
         String status;
         int statusColor;
         if (mcpConnected() && channelForPlatform(name) != null) {
-            status = "✅ Connect হয়েছে";
+            status = tr("✅ Connect হয়েছে","✅ Connected");
             statusColor = 0xFF4ADE80;
         } else {
-            status = "○ Disconnect হয়েছে";
+            status = tr("○ Disconnect হয়েছে","○ Disconnected");
             statusColor = 0xFFB8B2D9;
         }
         mid.addView(text(status, 14, statusColor, false));
@@ -777,7 +820,7 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         LinearLayout root = rootLayout();
         scroll.addView(root);
-        root.addView(text("প্রোফাইল", 28, LIGHT_TEXT, true));
+        root.addView(text(tr("প্রোফাইল","Profile"), 28, LIGHT_TEXT, true));
 
         LinearLayout c = card();
         c.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -833,7 +876,7 @@ public class MainActivity extends Activity {
                     public void onClick(DialogInterface d, int w) {
                         prefs.edit().putString("custom_name",
                                 nameInput.getText().toString().trim()).apply();
-                        Toast.makeText(MainActivity.this, "Save হয়েছে ✅",
+                        Toast.makeText(MainActivity.this,ui( "Save হয়েছে ✅"),
                                 Toast.LENGTH_SHORT).show();
                         showProfile();
                     }
@@ -853,7 +896,7 @@ public class MainActivity extends Activity {
 
     private Button backButton() {
         Button b = new Button(this);
-        b.setText("←  Back");
+        b.setText(ui("←  Back"));
         b.setTextColor(Color.WHITE);
         b.setBackgroundColor(Color.TRANSPARENT);
         b.setGravity(Gravity.START);
@@ -882,42 +925,42 @@ public class MainActivity extends Activity {
         bg.setStroke(dp(1), 0xFF7DD3FC);
         c.setBackground(bg);
         c.setElevation(dp(6));
-        c.setPadding(dp(18), dp(16), dp(18), dp(16));
+        c.setPadding(dp(14), dp(10), dp(14), dp(10));
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView icon = text("✈", 26, 0xFF0E7CC4, true);
+        TextView icon = text("✈", 20, 0xFF0E7CC4, true);
         icon.setGravity(Gravity.CENTER);
         GradientDrawable iconBg = new GradientDrawable();
         iconBg.setShape(GradientDrawable.OVAL);
         iconBg.setColor(0xFFFFFFFF);
         icon.setBackground(iconBg);
-        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(54), dp(54)));
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
         row.addView(icon);
         LinearLayout mid = new LinearLayout(this);
         mid.setOrientation(LinearLayout.VERTICAL);
         mid.setPadding(dp(14), 0, dp(8), 0);
         mid.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        mid.addView(text("📣 Telegram Channel-এ Join করো!", 19, Color.WHITE, true));
-        mid.addView(text("App-এর বিস্তারিত, tutorial আর নতুন update সবার আগে পাও", 13, 0xFFE0F2FE, false));
+        mid.addView(text(tr("📣 Telegram Channel-এ Join করুন!","📣 Join our Telegram Channel!"), 16, Color.WHITE, true));
+        mid.addView(text(tr("App-এর বিস্তারিত, tutorial আর নতুন update সবার আগে পাও","Get app details, tutorials and updates first"), 12, 0xFFE0F2FE, false));
         mid.addView(text("@chatmsocial", 14, Color.WHITE, true));
         row.addView(mid);
         c.addView(row);
         Button join = new Button(this);
-        join.setText("✈  এখনই Join করো");
+        join.setText(ui(tr("✈  এখনই Join করুন","✈  Join now")));
         join.setTextColor(0xFF0E7CC4);
-        join.setTextSize(16);
+        join.setTextSize(14);
         join.setTypeface(Typeface.DEFAULT_BOLD);
         join.setAllCaps(false);
         GradientDrawable jbg = new GradientDrawable();
         jbg.setColor(0xFFFFFFFF);
         jbg.setCornerRadius(dp(16));
         join.setBackground(jbg);
-        join.setPadding(dp(14), dp(11), dp(14), dp(11));
+        join.setPadding(dp(12), dp(7), dp(12), dp(7));
         LinearLayout.LayoutParams jlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        jlp.setMargins(0, dp(12), 0, 0);
+        jlp.setMargins(0, dp(8), 0, 0);
         join.setLayoutParams(jlp);
         View.OnClickListener open = new View.OnClickListener() {
             public void onClick(View v) {
@@ -925,7 +968,7 @@ public class MainActivity extends Activity {
                     startActivity(new Intent(Intent.ACTION_VIEW,
                             Uri.parse("https://t.me/chatmsocial")));
                 } catch (Exception e) {
-                    Toast.makeText(MainActivity.this, "Telegram খোলা গেল না",
+                    Toast.makeText(MainActivity.this,ui( tr("Telegram খোলা গেল না","Could not open Telegram")),
                             Toast.LENGTH_SHORT).show();
                 }
             }
@@ -944,6 +987,8 @@ public class MainActivity extends Activity {
         LinearLayout root = rootLayout();
         scroll.addView(root);
         root.addView(text("⚙️ Settings", 27, LIGHT_TEXT, true));
+        root.addView(sectionHeader(tr("Update","Update")));
+        root.addView(updateCard());
         root.addView(settingsProfileCard());
         root.addView(telegramJoinCard());
         root.addView(sectionHeader("AI"));
@@ -962,21 +1007,21 @@ public class MainActivity extends Activity {
         final Spinner thinkSpinner = styleSpinner(new Spinner(this),
                 new String[]{"minimal (সবচেয়ে দ্রুত)", "low (দ্রুত, recommended)",
                         "medium", "high (গভীর ভাবনা)", "xhigh (সবচেয়ে গভীর)"});
-        String savedThink = prefs.getString("thinking", "low");
-        if ("default".equals(savedThink)) savedThink = "low";
+        String savedThink = prefs.getString("thinking", "minimal");
+        if ("default".equals(savedThink) || "low".equals(savedThink)) savedThink = "minimal";
         for (int i = 0; i < thinkLevels.length; i++) {
             if (thinkLevels[i].equals(savedThink)) thinkSpinner.setSelection(i);
         }
         c.addView(thinkSpinner);
 
         final Switch grounding = new Switch(this);
-        grounding.setText("Google Search grounding");
+        grounding.setText(ui("Google Search grounding"));
         grounding.setChecked(prefs.getBoolean("grounding", false));
         grounding.setPadding(0, dp(6), 0, dp(2));
         c.addView(styleSwitch(grounding));
 
         final Switch approval = new Switch(this);
-        approval.setText("Action-এর আগে approval চাইবে");
+        approval.setText(ui("Action-এর আগে approval চাইবে"));
         approval.setChecked(prefs.getBoolean("require_approval", true));
         c.addView(styleSwitch(approval));
 
@@ -1016,7 +1061,7 @@ public class MainActivity extends Activity {
                 saveSettings(modelSpinner, thinkSpinner,
                         thinkLevels, grounding, approval);
                 final String model = prefs.getString("gemini_model", "auto");
-                status.setText("কাজ চলছে");
+                status.setText(ui("কাজ চলছে"));
                 new Thread(new Runnable() {
                     public void run() {
                         try {
@@ -1027,11 +1072,11 @@ public class MainActivity extends Activity {
                                     client.lastModelUsed).apply();
                             final String msg = "কাজ চলছে";
                             runOnUiThread(new Runnable() {
-                                public void run() { status.setText(msg); }
+                                public void run() { status.setText(ui(msg)); }
                             });
                         } catch (final Exception e) {
                             runOnUiThread(new Runnable() {
-                                public void run() { status.setText("কাজ চলছে না"); }
+                                public void run() { status.setText(ui("কাজ চলছে না")); }
                             });
                         }
                     }
@@ -1068,7 +1113,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < MCP_PRESET_KEYS.length; i++) {
             final int idx = i;
             Button chip = new Button(this);
-            chip.setText(MCP_PRESET_LABELS[i]);
+            chip.setText(ui(MCP_PRESET_LABELS[i]));
             chip.setTextSize(13);
             chip.setMinHeight(0);
             chip.setMinimumHeight(0);
@@ -1086,7 +1131,7 @@ public class MainActivity extends Activity {
                     prefs.edit().putString("mcp_preset", MCP_PRESET_KEYS[idx]).apply();
                     applyMcpPresetLabels(presetBtns, MCP_PRESET_KEYS[idx],
                             mcpNote, connectBtn);
-                    mcpStatus.setText(mcpStatusText());
+                    mcpStatus.setText(ui(mcpStatusText()));
                 }
             });
             presetBtns[i] = chip;
@@ -1102,7 +1147,7 @@ public class MainActivity extends Activity {
         connectBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 saveMcpUrl(mcpUrlInput);
-                mcpStatus.setText("Connect হচ্ছে…");
+                mcpStatus.setText(ui("Connect হচ্ছে…"));
                 startMcpConnect(mcpStatus);
             }
         });
@@ -1131,11 +1176,9 @@ public class MainActivity extends Activity {
         root.addView(privacyCard());
         root.addView(sectionHeader("Background Play"));
         root.addView(backgroundPlayCard());
-        root.addView(sectionHeader("Update"));
-        root.addView(updateCard());
         root.addView(sectionHeader("About"));
         LinearLayout about = compactCard();
-        about.addView(text("ChatM Social  v4.7", 16, LIGHT_TEXT, true));
+        about.addView(text("ChatM Social  v4.8", 16, LIGHT_TEXT, true));
         about.addView(text(mcpConnected() ? "✅ Connect হয়েছে" : "○ Disconnect হয়েছে",
                 13, 0xFFB8B2D9, false));
         root.addView(about);
@@ -1154,12 +1197,12 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
         c.addView(text(exempt
                 ? "✅ Battery optimization off — গান minimize/background-এ চলবে।"
-                : "গান minimize করলে বন্ধ হলে battery optimization off করো — "
+                : "গান minimize করলে বন্ধ হলে battery optimization off করুন — "
                   + "phone app-কে background-এ থামিয়ে দেয়।",
                 13, 0xFFB8B2D9, false));
         Button btn = compactButton(primaryButton(exempt
                 ? "✅ Battery optimization off আছে"
-                : "🔋 Battery optimization off করো"));
+                : "🔋 Battery optimization off করুন"));
         btn.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1233,34 +1276,34 @@ public class MainActivity extends Activity {
             public void onProgress(int percent, long downloaded, long total) {
                 dlBar.setVisibility(View.VISIBLE);
                 dlBar.setProgress(percent);
-                status.setText("⬇️ Download হচ্ছে… " + percent + "%");
-                btn.setText("⬇️  Downloading… " + percent + "%");
+                status.setText(ui("⬇️ Download হচ্ছে… " + percent + "%"));
+                btn.setText(ui("⬇️  Downloading… " + percent + "%"));
                 btn.setEnabled(false);
             }
             public void onResult(boolean updateAvailable, String latest,
                                  String apkUrl, String message) {
-                status.setText(message);
+                status.setText(ui(message));
                 if (updateAvailable && apkUrl != null && !apkUrl.isEmpty()
                         && message.startsWith("🎉")) {
                     dlBar.setVisibility(View.GONE);
                     pendingUrl[0] = apkUrl;
                     pendingVer[0] = latest;
-                    btn.setText("⬇️  Update download করো (v" + latest + ")");
+                    btn.setText(ui("⬇️  Update download করুন (v" + latest + ")"));
                     btn.setEnabled(true);
                 } else if (message.startsWith("⬇️")) {
                     dlBar.setVisibility(View.VISIBLE);
-                    btn.setText("⬇️  Downloading… 0%");
+                    btn.setText(ui("⬇️  Downloading… 0%"));
                     btn.setEnabled(false);
                 } else if (message.startsWith("📦")) {
                     dlBar.setProgress(100);
                     dlBar.setVisibility(View.VISIBLE);
                     pendingUrl[0] = "";
-                    btn.setText("🔄  Checking for update");
+                    btn.setText(ui("🔄  Checking for update"));
                     btn.setEnabled(true);
                 } else {
                     dlBar.setVisibility(View.GONE);
                     dlBar.setProgress(0);
-                    btn.setText("🔄  Checking for update");
+                    btn.setText(ui("🔄  Checking for update"));
                     btn.setEnabled(true);
                 }
             }
@@ -1273,7 +1316,7 @@ public class MainActivity extends Activity {
                             pendingUrl[0], pendingVer[0], cb);
                 } else {
                     btn.setEnabled(false);
-                    status.setText("Checking…");
+                    status.setText(ui("Checking…"));
                     UpdateChecker.check(MainActivity.this, cb);
                 }
             }
@@ -1363,11 +1406,11 @@ public class MainActivity extends Activity {
             presetBtns[i].setPadding(dp(8), dp(6), dp(8), dp(6));
         }
         if ("rizamo".equals(preset)) {
-            note.setText("Free: ২টা account, unlimited post · API key লাগবে না");
+            note.setText(ui("Free: ২টা account, unlimited post · API key লাগবে না"));
         } else {
-            note.setText("যেকোনো MCP server URL দাও · Connect-এ login হবে, API key লাগবে না");
+            note.setText(ui("যেকোনো MCP server URL দিন · Connect-এ login হবে, API key লাগবে না"));
         }
-        connectBtn.setText(mcpConnected() ? "🔄  আবার Connect" : "🔌  MCP Connect");
+        connectBtn.setText(ui(mcpConnected() ? "🔄  আবার Connect" : "🔌  MCP Connect"));
     }
 
     private void saveMcpUrl(EditText input) {
@@ -1491,16 +1534,16 @@ public class MainActivity extends Activity {
                         public void run() {
                             try {
                                 startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-                                if (status != null) status.setText("Connect হচ্ছে…");
+                                if (status != null) status.setText(ui("Connect হচ্ছে…"));
                             } catch (Exception e) {
-                                if (status != null) status.setText("❌ ব্যর্থ");
+                                if (status != null) status.setText(ui("❌ ব্যর্থ"));
                             }
                         }
                     });
                 } catch (final Exception e) {
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            if (status != null) status.setText("❌ ব্যর্থ");
+                            if (status != null) status.setText(ui("❌ ব্যর্থ"));
                         }
                     });
                 }
@@ -1517,18 +1560,18 @@ public class MainActivity extends Activity {
         final String code = data.getQueryParameter("code");
         String state = data.getQueryParameter("state");
         if (error != null) {
-            Toast.makeText(this, "❌ ব্যর্থ", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this,ui( "❌ ব্যর্থ"), Toast.LENGTH_SHORT).show();
             showSettings();
             return true;
         }
         if (code == null || code.isEmpty()) return false;
         String savedState = prefs.getString("oauth_state", "");
         if (savedState != null && !savedState.isEmpty() && !savedState.equals(state)) {
-            Toast.makeText(this, "❌ ব্যর্থ", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this,ui( "❌ ব্যর্থ"), Toast.LENGTH_SHORT).show();
             showSettings();
             return true;
         }
-        Toast.makeText(this, "Connect হচ্ছে…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this,ui( "Connect হচ্ছে…"), Toast.LENGTH_SHORT).show();
         showSettings();
         new Thread(new Runnable() {
             public void run() {
@@ -1542,16 +1585,16 @@ public class MainActivity extends Activity {
                     String info = refreshMcpData();
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            Toast.makeText(MainActivity.this,
-                                    "✅ Connect হয়েছে", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(MainActivity.this,ui(
+                                    "✅ Connect হয়েছে"), Toast.LENGTH_SHORT).show();
                             showHome();
                         }
                     });
                 } catch (final Exception e) {
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            Toast.makeText(MainActivity.this,
-                                    "❌ ব্যর্থ", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(MainActivity.this,ui(
+                                    "❌ ব্যর্থ"), Toast.LENGTH_SHORT).show();
                             showSettings();
                         }
                     });
@@ -1580,8 +1623,8 @@ public class MainActivity extends Activity {
                 mcpToolsCache = null;
                 runOnUiThread(new Runnable() {
                     public void run() {
-                        if (status != null) status.setText(mcpStatusText());
-                        Toast.makeText(MainActivity.this, "Disconnect হয়েছে",
+                        if (status != null) status.setText(ui(mcpStatusText()));
+                        Toast.makeText(MainActivity.this,ui( "Disconnect হয়েছে"),
                                 Toast.LENGTH_SHORT).show();
                         showSettings();
                     }
@@ -1592,7 +1635,7 @@ public class MainActivity extends Activity {
 
     private void testMcpConnection(final TextView status) {
         if (!mcpConnected()) {
-            status.setText("○ Disconnect হয়েছে");
+            status.setText(ui("○ Disconnect হয়েছে"));
             return;
         }
         new Thread(new Runnable() {
@@ -1601,12 +1644,12 @@ public class MainActivity extends Activity {
                     String info = refreshMcpData();
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            status.setText("✅ সফল");
+                            status.setText(ui("✅ সফল"));
                         }
                     });
                 } catch (final Exception e) {
                     runOnUiThread(new Runnable() {
-                        public void run() { status.setText("❌ ব্যর্থ"); }
+                        public void run() { status.setText(ui("❌ ব্যর্থ")); }
                     });
                 }
             }
@@ -1829,7 +1872,7 @@ public class MainActivity extends Activity {
     }
 
     private String fmtDate(long ms) {
-        return new SimpleDateFormat("d MMM, h:mm a", Locale.US).format(new Date(ms));
+        return new SimpleDateFormat("d MMM, h:mm a", dateLocale()).format(new Date(ms));
     }
 
     // ----- local posts (draft / scheduled) -----
@@ -1942,8 +1985,8 @@ public class MainActivity extends Activity {
         wrap.setOrientation(LinearLayout.VERTICAL);
         String greet = "আসসালামু আলাইকুম, " + appDisplayName();
         wrap.addView(text(greet, 16, LIGHT_TEXT, true));
-        wrap.addView(text(new SimpleDateFormat("EEEE, d MMMM", Locale.US).format(new Date())
-                + (followers < 0 ? "  ·  data পেতে Analytics-এ Refresh করো" : "  ·  MCP data"),
+        wrap.addView(text(new SimpleDateFormat("EEEE, d MMMM", dateLocale()).format(new Date())
+                + (followers < 0 ? "  ·  data পেতে Analytics-এ Refresh করুন" : "  ·  MCP data"),
                 12, 0xCCC4BEE6, false));
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1982,7 +2025,7 @@ public class MainActivity extends Activity {
     }
     private Button quickBtn(String label, final Runnable action) {
         Button b = new Button(this);
-        b.setText(label); b.setTextSize(12); b.setAllCaps(false);
+        b.setText(ui(label)); b.setTextSize(12); b.setAllCaps(false);
         b.setTextColor(LIGHT_TEXT); b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setMinHeight(0); b.setMinimumHeight(0);
         GradientDrawable bg = new GradientDrawable();
@@ -2001,7 +2044,7 @@ public class MainActivity extends Activity {
 
     // ----- Gemini one-shot (caption / hashtag / reply) -----
     private void askGemini(final String prompt, final TextView status, final AiCallback cb) {
-        if (status != null) status.setText("AI লিখছে…");
+        if (status != null) status.setText(ui("AI লিখছে…"));
         new Thread(new Runnable() {
             public void run() {
                 try {
@@ -2014,7 +2057,7 @@ public class MainActivity extends Activity {
                             prefs.getString("gemini_model", "auto"),
                             prefs.getString("last_working_model", ""));
                     client.streamChat(contents,
-                            "তুমি social media assistant. শুধু চাওয়া লেখাটাই দাও, বাড়তি কথা নয়।",
+                            "আপনি social media assistant. শুধু চাওয়া লেখাটাই দিন, বাড়তি কথা নয়।",
                             null, "low", new GeminiClient.Callback() {
                         public void onTextDelta(String d, String full) {}
                         public void onStatus(String m) {}
@@ -2024,7 +2067,7 @@ public class MainActivity extends Activity {
                             prefs.edit().putString("last_working_model", modelUsed).apply();
                             runOnUiThread(new Runnable() {
                                 public void run() {
-                                    if (status != null) status.setText("✅ হয়ে গেছে");
+                                    if (status != null) status.setText(ui("✅ হয়ে গেছে"));
                                     cb.done(full == null ? "" : full.trim());
                                 }
                             });
@@ -2032,14 +2075,14 @@ public class MainActivity extends Activity {
                         public void onError(String message, int code) {
                             runOnUiThread(new Runnable() {
                                 public void run() {
-                                    if (status != null) status.setText("❌ ব্যর্থ");
+                                    if (status != null) status.setText(ui("❌ ব্যর্থ"));
                                 }
                             });
                         }
                     });
                 } catch (Exception e) {
                     runOnUiThread(new Runnable() {
-                        public void run() { if (status != null) status.setText("❌ ব্যর্থ"); }
+                        public void run() { if (status != null) status.setText(ui("❌ ব্যর্থ")); }
                     });
                 }
             }
@@ -2125,8 +2168,8 @@ public class MainActivity extends Activity {
         if (!title.isEmpty() && thisViews > m[6]) { m[6] = thisViews; top[0] = title; }
     }
     private void refreshAnalytics(final String platform, final TextView status) {
-        if (!mcpConnected()) { status.setText("আগে MCP Connect করো (Profile → Settings)"); return; }
-        status.setText("Data আনা হচ্ছে…");
+        if (!mcpConnected()) { status.setText(ui("আগে MCP Connect করুন (Profile → Settings)")); return; }
+        status.setText(ui("Data আনা হচ্ছে…"));
         new Thread(new Runnable() {
             public void run() {
                 try {
@@ -2146,14 +2189,14 @@ public class MainActivity extends Activity {
                     saveSnapshot(platform, m[0], m[1], engagement, top[0]);
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            Toast.makeText(MainActivity.this, "✅ Data আপডেট হয়েছে", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(MainActivity.this,ui( "✅ Data আপডেট হয়েছে"), Toast.LENGTH_SHORT).show();
                             if ("analytics".equals(currentScreen)) showAnalytics();
                             else if ("home".equals(currentScreen)) showHome();
                         }
                     });
                 } catch (final Exception e) {
                     runOnUiThread(new Runnable() {
-                        public void run() { status.setText("❌ Data পাওয়া যায়নি — MCP channel connect আছে কিনা দেখো"); }
+                        public void run() { status.setText(ui("❌ Data পাওয়া যায়নি — MCP channel connect আছে কিনা দেখুন")); }
                     });
                 }
             }
@@ -2175,7 +2218,7 @@ public class MainActivity extends Activity {
         LinearLayout root = rootLayout();
         scroll.addView(root);
         root.addView(text("Calendar", 26, LIGHT_TEXT, true));
-        root.addView(text("Scheduled ও draft post — দিন বেছে দেখো", 14, 0xE6EDE9FF, false));
+        root.addView(text("Scheduled ও draft post — দিন বেছে দেখুন", 14, 0xE6EDE9FF, false));
 
         // week strip: today-3 .. today+3
         LinearLayout strip = new LinearLayout(this);
@@ -2184,7 +2227,7 @@ public class MainActivity extends Activity {
         for (int i = -3; i <= 3; i++) {
             final long day = today + i * 86400000L;
             Calendar c = Calendar.getInstance(); c.setTimeInMillis(day);
-            String label = new SimpleDateFormat("EEE", Locale.US).format(new Date(day))
+            String label = new SimpleDateFormat("EEE", dateLocale()).format(new Date(day))
                     + "\n" + c.get(Calendar.DAY_OF_MONTH);
             boolean sel = day == calSelectedDay;
             TextView t = text(label, 13, sel ? Color.WHITE : LIGHT_TEXT, sel);
@@ -2227,7 +2270,7 @@ public class MainActivity extends Activity {
         });
         root.addView(histBtn);
 
-        root.addView(sectionHeader(new SimpleDateFormat("EEEE, d MMMM", Locale.US)
+        root.addView(sectionHeader(new SimpleDateFormat("EEEE, d MMMM", dateLocale())
                 .format(new Date(calSelectedDay))));
         JSONArray posts = loadLocalPosts();
         int shown = 0;
@@ -2240,7 +2283,7 @@ public class MainActivity extends Activity {
         }
         if (shown == 0) {
             LinearLayout empty = card();
-            empty.addView(text("এই দিনে কোনো post নেই। ＋ নতুন Post চাপ দাও।", 14, 0xFFB8B2D9, false));
+            empty.addView(text("এই দিনে কোনো post নেই। ＋ নতুন Post চাপ দিন।", 14, 0xFFB8B2D9, false));
             root.addView(empty);
         }
         root.addView(sectionHeader("সব Draft / Scheduled"));
@@ -2270,8 +2313,8 @@ public class MainActivity extends Activity {
         int bestH = 20;
         for (int h = 0; h < 24; h++) if (hours[h] > hours[bestH]) bestH = h;
         Calendar c = Calendar.getInstance(); c.set(Calendar.HOUR_OF_DAY, bestH); c.set(Calendar.MINUTE, 0);
-        return "তোমার scheduled post অনুযায়ী: "
-                + new SimpleDateFormat("h:mm a", Locale.US).format(c.getTime());
+        return "আপনার scheduled post অনুযায়ী: "
+                + new SimpleDateFormat("h:mm a", dateLocale()).format(c.getTime());
     }
     private View localPostCard(final JSONObject post) {
         LinearLayout c = card();
@@ -2307,7 +2350,7 @@ public class MainActivity extends Activity {
         del.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 deleteLocalPost(post.optLong("id"));
-                Toast.makeText(MainActivity.this, "Delete হয়েছে", Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this,ui( "Delete হয়েছে"), Toast.LENGTH_SHORT).show();
                 if ("drafts".equals(currentScreen)) showDrafts(); else showCalendar();
             }
         });
@@ -2403,7 +2446,7 @@ public class MainActivity extends Activity {
             empty.setGravity(Gravity.CENTER_HORIZONTAL);
             empty.addView(text("🕘", 34, LIGHT_TEXT, false));
             TextView msg = text("all".equals(historyFilter)
-                    ? "এখনো কোনো post নেই।\n＋ Post চাপ দিয়ে প্রথম post বানাও।"
+                    ? "এখনো কোনো post নেই।\n＋ Post চাপ দিয়ে প্রথম post বানিন।"
                     : "এই ধরনের কোনো post নেই।", 14, 0xFFB8B2D9, false);
             msg.setGravity(Gravity.CENTER);
             msg.setPadding(0, dp(6), 0, dp(4));
@@ -2411,11 +2454,6 @@ public class MainActivity extends Activity {
             root.addView(empty);
         } else {
             for (JSONObject o : list) root.addView(historyCard(o));
-            TextView hint = text("Card-এ tap = detail · long-press = delete",
-                    11, HINT_TEXT, false);
-            hint.setGravity(Gravity.CENTER);
-            hint.setPadding(0, dp(8), 0, dp(4));
-            root.addView(hint);
         }
         setTabContent(scroll, "home".equals(historyReturn) ? "home"
                 : "calendar".equals(historyReturn) ? "calendar" : "profile");
@@ -2614,13 +2652,13 @@ public class MainActivity extends Activity {
         AlertDialog.Builder b = new AlertDialog.Builder(this)
                 .setTitle(headline.isEmpty() ? "Post" : headline)
                 .setMessage(sb.toString())
-                .setNegativeButton("বন্ধ করো", null)
+                .setNegativeButton("বন্ধ করুন", null)
                 .setNeutralButton("Delete", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) { confirmDeleteHistory(post); }
                 });
         // Published post edit করা যায় না; বাকিগুলো composer-এ edit হবে।
         if (!"published".equals(post.optString("status"))) {
-            b.setPositiveButton("✏️ Edit", new DialogInterface.OnClickListener() {
+            b.setPositiveButton(ui("✏️ Edit"), new DialogInterface.OnClickListener() {
                 public void onClick(DialogInterface d, int w) { showComposer(post.optLong("id")); }
             });
         }
@@ -2634,7 +2672,7 @@ public class MainActivity extends Activity {
                 .setPositiveButton("Delete", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         deleteLocalPost(post.optLong("id"));
-                        Toast.makeText(MainActivity.this, "Delete হয়েছে",
+                        Toast.makeText(MainActivity.this,ui( "Delete হয়েছে"),
                                 Toast.LENGTH_SHORT).show();
                         showHistory();
                     }
@@ -2702,7 +2740,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < PLATFORMS.length; i++) {
             final int idx = i;
             Button chip = new Button(this);
-            chip.setText(PLATFORMS[i]); chip.setTextSize(12); chip.setAllCaps(false);
+            chip.setText(ui(PLATFORMS[i])); chip.setTextSize(12); chip.setAllCaps(false);
             chip.setMinHeight(0); chip.setMinimumHeight(0);
             chip.setTypeface(Typeface.DEFAULT_BOLD);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
@@ -2727,11 +2765,11 @@ public class MainActivity extends Activity {
         c.addView(compactLabel("Photo / Video (ফোন থেকে)"));
         LinearLayout mediaRow = new LinearLayout(this);
         mediaRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button photoBtn = compactButton(lightButton("🖼️ Photo যোগ করো", LIGHT_TEXT));
+        Button photoBtn = compactButton(lightButton("🖼️ Photo যোগ করুন", LIGHT_TEXT));
         photoBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { pickMedia("image"); }
         });
-        Button videoBtn = compactButton(lightButton("🎬 Video যোগ করো", LIGHT_TEXT));
+        Button videoBtn = compactButton(lightButton("🎬 Video যোগ করুন", LIGHT_TEXT));
         videoBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { pickMedia("video"); }
         });
@@ -2755,7 +2793,7 @@ public class MainActivity extends Activity {
         FrameLayout mediaFrame = new FrameLayout(this);
         mediaFrame.addView(composerMediaPreview);
         Button removeMedia = new Button(this);
-        removeMedia.setText("✕ Remove");
+        removeMedia.setText(ui("✕ Remove"));
         removeMedia.setTextSize(12);
         removeMedia.setAllCaps(false);
         removeMedia.setTypeface(Typeface.DEFAULT_BOLD);
@@ -2806,7 +2844,7 @@ public class MainActivity extends Activity {
         aiCaption.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 String topic = caption.getText().toString().trim();
-                if (topic.isEmpty()) { status.setText("আগে বিষয়টা এক লাইনে লেখো"); return; }
+                if (topic.isEmpty()) { status.setText(ui("আগে বিষয়টা এক লাইনে লেখো")); return; }
                 boolean yt = isSelected(selected, "YouTube");
                 askGemini("এই বিষয়ে social media caption লেখো বাংলায়, আকর্ষণীয়, ২-৩ লাইন"
                         + (yt ? ", hashtag ছাড়া (hashtag description-এ যাবে): "
@@ -2821,16 +2859,16 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 String topic = caption.getText().toString().trim();
                 if (topic.isEmpty()) topic = ytTitle.getText().toString().trim();
-                if (topic.isEmpty()) { status.setText("আগে caption লেখো"); return; }
+                if (topic.isEmpty()) { status.setText(ui("আগে caption লেখো")); return; }
                 final boolean yt = isSelected(selected, "YouTube");
-                askGemini("এই caption-এর জন্য শুধু ৫টা hashtag দাও, এক লাইনে: " + topic,
+                askGemini("এই caption-এর জন্য শুধু ৫টা hashtag দিন, এক লাইনে: " + topic,
                         status, new AiCallback() {
                     public void done(String text) {
                         if (text.isEmpty()) return;
                         if (yt) {
                             String old = ytDesc.getText().toString().trim();
                             ytDesc.setText(old.isEmpty() ? text : old + "\n" + text);
-                            status.setText("✅ Hashtag description-এ যোগ হয়েছে");
+                            status.setText(ui("✅ Hashtag description-এ যোগ হয়েছে"));
                         } else {
                             caption.setText(caption.getText().toString().trim() + "\n" + text);
                         }
@@ -2861,7 +2899,7 @@ public class MainActivity extends Activity {
                                 cal.set(Calendar.MINUTE, min);
                                 cal.set(Calendar.SECOND, 0);
                                 when[0] = cal.getTimeInMillis();
-                                whenBtn.setText(fmtDate(when[0]));
+                                whenBtn.setText(ui(fmtDate(when[0])));
                             }
                         }, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), false).show();
                     }
@@ -2881,7 +2919,7 @@ public class MainActivity extends Activity {
                 if (post == null) return;
                 PublishEngine.cancelAlarm(MainActivity.this, post.optLong("id"));
                 upsertLocalPost(post);
-                Toast.makeText(MainActivity.this, "✅ Draft save হয়েছে",
+                Toast.makeText(MainActivity.this,ui( "✅ Draft save হয়েছে"),
                         Toast.LENGTH_SHORT).show();
                 showCalendar();
             }
@@ -2890,7 +2928,7 @@ public class MainActivity extends Activity {
         schedBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 if (when[0] <= System.currentTimeMillis() + 30000) {
-                    status.setText("Schedule-এর সময় ভবিষ্যতে দাও");
+                    status.setText(ui("Schedule-এর সময় ভবিষ্যতে দিন"));
                     return;
                 }
                 JSONObject post = buildComposerPost(editId, caption, ytTitle, ytDesc,
@@ -2908,7 +2946,7 @@ public class MainActivity extends Activity {
         row.addView(draftBtn); row.addView(schedBtn);
         c.addView(row);
 
-        Button publishBtn = compactButton(primaryButton("🚀 এখন Publish করো"));
+        Button publishBtn = compactButton(primaryButton("🚀 এখন Publish করুন"));
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         plp.setMargins(dp(4), dp(8), dp(4), 0);
@@ -2944,17 +2982,17 @@ public class MainActivity extends Activity {
     private void refreshComposerFbNote() {
         if (composerFbNote == null || composerSelected == null) return;
         if (!isSelected(composerSelected, "Facebook")) {
-            composerFbNote.setText("");
+            composerFbNote.setText(ui(""));
             composerFbNote.setVisibility(View.GONE);
             return;
         }
         composerFbNote.setVisibility(View.VISIBLE);
         if ("video".equals(composerMediaType)) {
-            composerFbNote.setText("📘 Facebook-এ video = Reels হিসেবে যাবে");
+            composerFbNote.setText(ui("📘 Facebook-এ video = Reels হিসেবে যাবে"));
         } else if ("image".equals(composerMediaType)) {
-            composerFbNote.setText("📘 Facebook-এ photo post হিসেবে যাবে");
+            composerFbNote.setText(ui("📘 Facebook-এ photo post হিসেবে যাবে"));
         } else {
-            composerFbNote.setText("📘 Facebook: photo দিলে photo post, video দিলে Reels");
+            composerFbNote.setText(ui("📘 Facebook: photo দিলে photo post, video দিলে Reels"));
         }
     }
 
@@ -3003,9 +3041,9 @@ public class MainActivity extends Activity {
         } else {
             composerMediaPreview.setVisibility(View.GONE);
         }
-        composerMediaLabel.setText(("video".equals(composerMediaType) ? "🎬 " : "🖼️ ")
+        composerMediaLabel.setText(ui(("video".equals(composerMediaType) ? "🎬 " : "🖼️ ")
                 + composerMediaName
-                + (composerMediaSize > 0 ? "  ·  " + fmtSize(composerMediaSize) : ""));
+                + (composerMediaSize > 0 ? "  ·  " + fmtSize(composerMediaSize) : "")));
         refreshComposerFbNote();
     }
 
@@ -3016,17 +3054,17 @@ public class MainActivity extends Activity {
         String text = caption.getText().toString().trim();
         JSONArray plats = selectedPlatforms(selected);
         if (plats.length() == 0) {
-            status.setText("আগে platform বাছো");
+            status.setText(ui("আগে platform বাছো"));
             return null;
         }
         if (text.isEmpty() && composerMediaUri.isEmpty()
                 && ytTitle.getText().toString().trim().isEmpty()) {
-            status.setText("Caption বা photo/video দাও");
+            status.setText(ui("Caption বা photo/video দিন"));
             return null;
         }
         if (strict && isSelected(selected, "YouTube")
                 && ytTitle.getText().toString().trim().isEmpty()) {
-            status.setText("YouTube-এর জন্য Title দাও");
+            status.setText(ui("YouTube-এর জন্য Title দিন"));
             return null;
         }
         try {
@@ -3045,7 +3083,7 @@ public class MainActivity extends Activity {
             post.put("media_size", composerMediaSize);
             return post;
         } catch (Exception e) {
-            status.setText("❌ ব্যর্থ");
+            status.setText(ui("❌ ব্যর্থ"));
             return null;
         }
     }
@@ -3118,7 +3156,7 @@ public class MainActivity extends Activity {
         pp.bar.setLayoutParams(blp);
         box.addView(pp.bar);
         Button cancel = new Button(this);
-        cancel.setText("Cancel");
+        cancel.setText(ui("Cancel"));
         cancel.setTextSize(13);
         cancel.setAllCaps(false);
         cancel.setMinHeight(0);
@@ -3153,7 +3191,7 @@ public class MainActivity extends Activity {
                     public void run() {
                         int target = Math.max(pp.shown, percent);
                         pp.shown = target;
-                        pp.label.setText("Publishing… " + target + "%");
+                        pp.label.setText(ui("Publishing… " + target + "%"));
                         if (Build.VERSION.SDK_INT >= 24) pp.bar.setProgress(target, true);
                         else pp.bar.setProgress(target);
                     }
@@ -3191,11 +3229,11 @@ public class MainActivity extends Activity {
     private void publishComposerPost(final JSONObject post, final TextView status,
                                      final boolean captionOnly) {
         if (!mcpConnected()) {
-            status.setText("MCP Connect নেই — Profile → Settings থেকে Connect করো, "
-                    + "অথবা Schedule করে রাখো");
+            status.setText(ui("MCP Connect নেই — Profile → Settings থেকে Connect করুন, "
+                    + "অথবা Schedule করে রাখুন"));
             return;
         }
-        status.setText("Publishing… 0%");
+        status.setText(ui("Publishing… 0%"));
         final PublishEngine engine = new PublishEngine(MainActivity.this);
         final Thread[] worker = new Thread[1];
         final PublishProgress pp = showPublishProgress(engine, worker);
@@ -3216,7 +3254,7 @@ public class MainActivity extends Activity {
                     PublishEngine.cancelAlarm(MainActivity.this, post.optLong("id"));
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            Toast.makeText(MainActivity.this, "✅ Publish হয়েছে",
+                            Toast.makeText(MainActivity.this,ui( "✅ Publish হয়েছে"),
                                     Toast.LENGTH_LONG).show();
                             showCalendar();
                         }
@@ -3224,13 +3262,13 @@ public class MainActivity extends Activity {
                 } catch (final PublishEngine.CancelledException e) {
                     dismissProgress(pp);
                     runOnUiThread(new Runnable() {
-                        public void run() { status.setText("Cancel হয়েছে"); }
+                        public void run() { status.setText(ui("Cancel হয়েছে")); }
                     });
                 } catch (final PublishEngine.MediaUnsupportedException e) {
                     dismissProgress(pp);
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            status.setText("❌ " + e.getMessage());
+                            status.setText(ui("❌ " + e.getMessage()));
                             new AlertDialog.Builder(MainActivity.this)
                                     .setTitle("Media পাঠানো যাচ্ছে না")
                                     .setMessage(e.getMessage()
@@ -3250,9 +3288,9 @@ public class MainActivity extends Activity {
                     dismissProgress(pp);
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            status.setText(engine.isCancelled()
+                            status.setText(ui(engine.isCancelled()
                                     ? "Cancel হয়েছে"
-                                    : "❌ Publish হয়নি: " + e.getMessage());
+                                    : "❌ Publish হয়নি: " + e.getMessage()));
                         }
                     });
                 }
@@ -3270,12 +3308,12 @@ public class MainActivity extends Activity {
         requestNotificationPermission();
         if (!mcpConnected()) {
             PublishEngine.scheduleAlarm(this, post);
-            Toast.makeText(this, "🗓 Schedule হয়েছে (ফোন থেকে publish হবে — "
-                    + "MCP Connect থাকতে হবে)", Toast.LENGTH_LONG).show();
+            Toast.makeText(this,ui( "🗓 Schedule হয়েছে (ফোন থেকে publish হবে — "
+                    + "MCP Connect থাকতে হবে)"), Toast.LENGTH_LONG).show();
             showCalendar();
             return;
         }
-        status.setText("Publishing… 0%");
+        status.setText(ui("Publishing… 0%"));
         final PublishEngine engine = new PublishEngine(MainActivity.this);
         final Thread[] worker = new Thread[1];
         final PublishProgress pp = showPublishProgress(engine, worker);
@@ -3294,13 +3332,13 @@ public class MainActivity extends Activity {
                                 upsertLocalPost(post);
                                 PublishEngine.cancelAlarm(MainActivity.this,
                                         post.optLong("id"));
-                                Toast.makeText(MainActivity.this,
-                                        "🗓 MCP-তে Schedule হয়েছে",
+                                Toast.makeText(MainActivity.this,ui(
+                                        "🗓 MCP-তে Schedule হয়েছে"),
                                         Toast.LENGTH_LONG).show();
                             } else {
                                 PublishEngine.scheduleAlarm(MainActivity.this, post);
-                                Toast.makeText(MainActivity.this,
-                                        "🗓 Schedule হয়েছে (সময় হলে ফোন থেকে publish হবে)",
+                                Toast.makeText(MainActivity.this,ui(
+                                        "🗓 Schedule হয়েছে (সময় হলে ফোন থেকে publish হবে)"),
                                         Toast.LENGTH_LONG).show();
                             }
                             showCalendar();
@@ -3309,13 +3347,13 @@ public class MainActivity extends Activity {
                 } catch (final PublishEngine.CancelledException e) {
                     dismissProgress(pp);
                     runOnUiThread(new Runnable() {
-                        public void run() { status.setText("Cancel হয়েছে"); }
+                        public void run() { status.setText(ui("Cancel হয়েছে")); }
                     });
                 } catch (final PublishEngine.MediaUnsupportedException e) {
                     dismissProgress(pp);
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            status.setText("❌ " + e.getMessage());
+                            status.setText(ui("❌ " + e.getMessage()));
                             new AlertDialog.Builder(MainActivity.this)
                                     .setTitle("Media পাঠানো যাচ্ছে না")
                                     .setMessage(e.getMessage()
@@ -3334,14 +3372,14 @@ public class MainActivity extends Activity {
                                             scheduleComposerPost(post, status);
                                         }
                                     })
-                                    .setNeutralButton("ফোনে Schedule রাখো",
+                                    .setNeutralButton("ফোনে Schedule রাখুন",
                                             new DialogInterface.OnClickListener() {
                                         public void onClick(DialogInterface d, int w) {
                                             PublishEngine.scheduleAlarm(
                                                     MainActivity.this, post);
-                                            Toast.makeText(MainActivity.this,
+                                            Toast.makeText(MainActivity.this,ui(
                                                     "🗓 Schedule রাখা হয়েছে — সময় হলে "
-                                                    + "আবার চেষ্টা হবে",
+                                                    + "আবার চেষ্টা হবে"),
                                                     Toast.LENGTH_LONG).show();
                                             showCalendar();
                                         }
@@ -3354,7 +3392,7 @@ public class MainActivity extends Activity {
                     dismissProgress(pp);
                     if (engine.isCancelled()) {
                         runOnUiThread(new Runnable() {
-                            public void run() { status.setText("Cancel হয়েছে"); }
+                            public void run() { status.setText(ui("Cancel হয়েছে")); }
                         });
                         return;
                     }
@@ -3362,10 +3400,10 @@ public class MainActivity extends Activity {
                         public void run() {
                             // Server schedule failed: keep local alarm as backup.
                             PublishEngine.scheduleAlarm(MainActivity.this, post);
-                            status.setText("MCP schedule হয়নি (" + e.getMessage()
-                                    + ") — ফোনে Schedule রাখা হয়েছে");
-                            Toast.makeText(MainActivity.this,
-                                    "🗓 Schedule রাখা হয়েছে (ফোন থেকে)",
+                            status.setText(ui("MCP schedule হয়নি (" + e.getMessage()
+                                    + ") — ফোনে Schedule রাখা হয়েছে"));
+                            Toast.makeText(MainActivity.this,ui(
+                                    "🗓 Schedule রাখা হয়েছে (ফোন থেকে)"),
                                     Toast.LENGTH_LONG).show();
                             showCalendar();
                         }
@@ -3441,7 +3479,7 @@ public class MainActivity extends Activity {
         final String[] filters = {"All", "Comments", "Messages"};
         for (final String f : filters) {
             Button chip = new Button(this);
-            chip.setText(f); chip.setTextSize(13); chip.setAllCaps(false);
+            chip.setText(ui(f)); chip.setTextSize(13); chip.setAllCaps(false);
             chip.setMinHeight(0); chip.setMinimumHeight(0);
             chip.setTypeface(Typeface.DEFAULT_BOLD);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
@@ -3475,8 +3513,8 @@ public class MainActivity extends Activity {
         if (shown == 0) {
             LinearLayout empty = card();
             empty.addView(text(mcpConnected()
-                    ? "এখনো কিছু আসেনি। Refresh চাপ দাও।"
-                    : "আগে MCP Connect করো (Profile → Settings), তারপর Refresh।",
+                    ? "এখনো কিছু আসেনি। Refresh চাপ দিন।"
+                    : "আগে MCP Connect করুন (Profile → Settings), তারপর Refresh।",
                     14, 0xFFB8B2D9, false));
             root.addView(empty);
         }
@@ -3499,7 +3537,7 @@ public class MainActivity extends Activity {
                                 + item.optString("text") + "\"",
                         status, new AiCallback() {
                     public void done(String text) {
-                        reply.setText("💬 " + text);
+                        reply.setText(ui("💬 " + text));
                         reply.setVisibility(View.VISIBLE);
                     }
                 });
@@ -3511,8 +3549,8 @@ public class MainActivity extends Activity {
         return c;
     }
     private void refreshInbox(final TextView status) {
-        if (!mcpConnected()) { status.setText("আগে MCP Connect করো (Profile → Settings)"); return; }
-        status.setText("আনা হচ্ছে…");
+        if (!mcpConnected()) { status.setText(ui("আগে MCP Connect করুন (Profile → Settings)")); return; }
+        status.setText(ui("আনা হচ্ছে…"));
         new Thread(new Runnable() {
             public void run() {
                 try {
@@ -3527,15 +3565,15 @@ public class MainActivity extends Activity {
                     prefs.edit().putString("inbox_cache_json", out.toString()).apply();
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            Toast.makeText(MainActivity.this,
-                                    out.length() == 0 ? "নতুন কিছু নেই" : "✅ Inbox আপডেট হয়েছে",
+                            Toast.makeText(MainActivity.this,ui(
+                                    out.length() == 0 ? "নতুন কিছু নেই" : "✅ Inbox আপডেট হয়েছে"),
                                     Toast.LENGTH_SHORT).show();
                             if ("inbox".equals(currentScreen)) showInbox();
                         }
                     });
                 } catch (final Exception e) {
                     runOnUiThread(new Runnable() {
-                        public void run() { status.setText("❌ আনা যায়নি — MCP channel connect আছে কিনা দেখো"); }
+                        public void run() { status.setText(ui("❌ আনা যায়নি — MCP channel connect আছে কিনা দেখুন")); }
                     });
                 }
             }
@@ -3638,7 +3676,7 @@ public class MainActivity extends Activity {
         LinearLayout chips = new LinearLayout(this); chips.setOrientation(LinearLayout.HORIZONTAL);
         for (final String platform : order) {
             Button chip = new Button(this);
-            chip.setText(platform); chip.setTextSize(13); chip.setAllCaps(false);
+            chip.setText(ui(platform)); chip.setTextSize(13); chip.setAllCaps(false);
             chip.setMinHeight(0); chip.setMinimumHeight(0);
             chip.setTypeface(Typeface.DEFAULT_BOLD);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -3667,8 +3705,8 @@ public class MainActivity extends Activity {
         if (snap == null) {
             LinearLayout empty = card();
             empty.addView(text(mcpConnected()
-                    ? analyticsPlatform + "-এর data এখনো আসেনি। Refresh চাপ দাও।"
-                    : "আগে MCP Connect করো (Profile → Settings), তারপর Refresh।",
+                    ? analyticsPlatform + "-এর data এখনো আসেনি। Refresh চাপ দিন।"
+                    : "আগে MCP Connect করুন (Profile → Settings), তারপর Refresh।",
                     14, 0xFFB8B2D9, false));
             root.addView(empty);
         } else {
@@ -3728,8 +3766,8 @@ public class MainActivity extends Activity {
             c.addView(t);
         }
         if (!any) c.addView(text(mcpConnected()
-                ? "Channel list এখনো আসেনি — Settings-এ MCP Connect করো।"
-                : "○ Disconnect হয়েছে — Settings থেকে MCP Connect করো।",
+                ? "Channel list এখনো আসেনি — Settings-এ MCP Connect করুন।"
+                : "○ Disconnect হয়েছে — Settings থেকে MCP Connect করুন।",
                 14, 0xFFB8B2D9, false));
         return c;
     }
@@ -3743,11 +3781,12 @@ public class MainActivity extends Activity {
     }
     private View profileMenuCard() {
         LinearLayout c = card();
+        c.addView(menuRow(tr("🔄  Check for Update","🔄  Check for Update"), new Runnable() { public void run() { showSettings(); } }));
         c.addView(menuRow("⚙️  Settings", new Runnable() { public void run() { showSettings(); } }));
         c.addView(menuRow("🕘  History", new Runnable() { public void run() { historyReturn = "profile"; showHistory(); } }));
         c.addView(menuRow("✏️  Drafts", new Runnable() { public void run() { showDrafts(); } }));
         c.addView(menuRow("🗓  Calendar", new Runnable() { public void run() { showCalendar(); } }));
-        c.addView(menuRow("🌐  ভাষা: " + ("en".equals(prefs.getString("app_language", "bn")) ? "English" : "বাংলা"),
+        c.addView(menuRow("🌐  ভাষা: " + ("en".equals(prefs.getString("app_language", "en")) ? "English" : "বাংলা"),
                 new Runnable() { public void run() { chooseLanguage(); } }));
         c.addView(menuRow("❓  Help", new Runnable() { public void run() { showHelp(); } }));
         return c;
@@ -3758,7 +3797,7 @@ public class MainActivity extends Activity {
                 .setItems(new CharSequence[]{"বাংলা", "English"}, new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int which) {
                         prefs.edit().putString("app_language", which == 1 ? "en" : "bn").apply();
-                        Toast.makeText(MainActivity.this, "✅ Save হয়েছে", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this,ui( which==1?"✅ Language: English":"✅ ভাষা: বাংলা"), Toast.LENGTH_SHORT).show();
                         showProfile();
                     }
                 }).show();
@@ -3767,9 +3806,9 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Help")
                 .setMessage("১. AI ready আছে, কোনো API key লাগবে না।\n"
-                        + "২. MCP Connect করে channel যোগ করো।\n"
+                        + "২. MCP Connect করে channel যোগ করুন।\n"
                         + "৩. Home থেকে platform chat, Calendar থেকে post schedule, "
-                        + "Inbox-এ comment/message, Analytics-এ growth দেখো।")
+                        + "Inbox-এ comment/message, Analytics-এ growth দেখুন।")
                 .setPositiveButton("ঠিক আছে", null)
                 .show();
     }
@@ -3801,7 +3840,7 @@ public class MainActivity extends Activity {
     }
     private Switch notifSwitch(String label, final String key, boolean def) {
         Switch sw = new Switch(this);
-        sw.setText(label);
+        sw.setText(ui(label));
         sw.setChecked(prefs.getBoolean(key, def));
         sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             public void onCheckedChanged(CompoundButton b, boolean checked) {
@@ -3825,10 +3864,13 @@ public class MainActivity extends Activity {
         c.addView(theme);
         c.addView(compactLabel("ভাষা / Language"));
         final Spinner lang = styleSpinner(new Spinner(this), new String[]{"বাংলা", "English"});
-        lang.setSelection("en".equals(prefs.getString("app_language", "bn")) ? 1 : 0);
+        lang.setSelection("en".equals(prefs.getString("app_language", "en")) ? 1 : 0);
         lang.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             public void onItemSelected(android.widget.AdapterView<?> parent, View view, int pos, long id) {
-                prefs.edit().putString("app_language", pos == 1 ? "en" : "bn").apply();
+                String old=prefs.getString("app_language","en");
+                String nw=pos == 1 ? "en" : "bn";
+                prefs.edit().putString("app_language", nw).apply();
+                if(!nw.equals(old)) showSettings();
             }
             public void onNothingSelected(android.widget.AdapterView<?> parent) {}
         });
@@ -3854,7 +3896,7 @@ public class MainActivity extends Activity {
                                 prefs.edit().remove("local_posts_json")
                                         .remove("inbox_cache_json")
                                         .remove("analytics_snapshots_json").apply();
-                                Toast.makeText(MainActivity.this, "✅ মুছে গেছে", Toast.LENGTH_SHORT).show();
+                                Toast.makeText(MainActivity.this,ui( "✅ মুছে গেছে"), Toast.LENGTH_SHORT).show();
                             }
                         })
                         .setNegativeButton("বাতিল", null)
@@ -3893,14 +3935,14 @@ public class MainActivity extends Activity {
                                 getSystemService(Context.CLIPBOARD_SERVICE);
                         if (cm != null) cm.setPrimaryClip(
                                 ClipData.newPlainText("upload-debug", log));
-                        Toast.makeText(MainActivity.this, "✅ Copy হয়েছে",
+                        Toast.makeText(MainActivity.this,ui( "✅ Copy হয়েছে"),
                                 Toast.LENGTH_SHORT).show();
                     }
                 })
                 .setNeutralButton("Clear", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         DebugLog.clear(MainActivity.this);
-                        Toast.makeText(MainActivity.this, "✅ Clear হয়েছে",
+                        Toast.makeText(MainActivity.this,ui( "✅ Clear হয়েছে"),
                                 Toast.LENGTH_SHORT).show();
                     }
                 })
@@ -3939,7 +3981,7 @@ public class MainActivity extends Activity {
         topRow.setOrientation(LinearLayout.HORIZONTAL);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
         Button histBtn = new Button(this);
-        histBtn.setText("☰"); histBtn.setTextSize(20); histBtn.setTextColor(Color.WHITE);
+        histBtn.setText(ui("☰")); histBtn.setTextSize(20); histBtn.setTextColor(Color.WHITE);
         histBtn.setBackgroundColor(Color.TRANSPARENT); histBtn.setPadding(dp(6),0,dp(6),0);
         histBtn.setOnClickListener(new View.OnClickListener(){
             public void onClick(View v){ showChatDrawer(); }});
@@ -3952,13 +3994,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         topRow.addView(title);
         Button newBtn = new Button(this);
-        newBtn.setText("✎"); newBtn.setTextSize(18); newBtn.setTextColor(Color.WHITE);
+        newBtn.setText(ui("✎")); newBtn.setTextSize(18); newBtn.setTextColor(Color.WHITE);
         newBtn.setBackgroundColor(Color.TRANSPARENT); newBtn.setPadding(dp(6),0,dp(6),0);
         newBtn.setOnClickListener(new View.OnClickListener(){
             public void onClick(View v){ newChat(); }});
         topRow.addView(newBtn);
         Button browserBtn = new Button(this);
-        browserBtn.setText("🌐");
+        browserBtn.setText(ui("🌐"));
         browserBtn.setTextSize(16);
         browserBtn.setBackgroundColor(Color.TRANSPARENT);
         browserBtn.setPadding(dp(6), 0, dp(6), 0);
@@ -3966,6 +4008,20 @@ public class MainActivity extends Activity {
             public void onClick(View v) { browser().showPanel(); }
         });
         topRow.addView(browserBtn);
+        TextView callBtn = text("\u260E", 17, Color.WHITE, true);
+        if (platform != null) callBtn.setVisibility(View.GONE); // call only in Chat
+        callBtn.setGravity(Gravity.CENTER);
+        GradientDrawable callBg = new GradientDrawable(
+            GradientDrawable.Orientation.TL_BR, new int[]{0xFF7C3AED,0xFF0EA5A4});
+        callBg.setShape(GradientDrawable.OVAL);
+        callBtn.setBackground(callBg);
+        callBtn.setElevation(dp(3));
+        LinearLayout.LayoutParams callLp = new LinearLayout.LayoutParams(dp(38),dp(38));
+        callLp.setMargins(dp(4),0,dp(4),0);
+        callBtn.setLayoutParams(callLp);
+        callBtn.setOnClickListener(new View.OnClickListener(){
+            public void onClick(View v){ showLiveCall(); }});
+        topRow.addView(callBtn);
         if (mcpConnected()) {
             TextView mcpPill = text("● MCP", 13, 0xFF4ADE80, true);
             GradientDrawable mcpBg = new GradientDrawable();
@@ -4013,13 +4069,13 @@ public class MainActivity extends Activity {
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
         String[] chipLabels = platform == null
-                ? new String[]{"যেকোনো chat", "সবখানে post করো", "🌐 Website খোলো", "Weekly report"}
+                ? new String[]{"যেকোনো chat", "সবখানে post করুন", "🌐 Website খুলুন", "Weekly report"}
                 : "Messenger".equals(platform)
-                ? new String[]{"Message দেখাও", "Message-এর reply দাও", "Unread message"}
-                : new String[]{"Post করো", "Analytics দেখাও", "Comment reply", "Profile বদলাও"};
+                ? new String[]{"Message দেখাও", "Message-এর reply দিন", "Unread message"}
+                : new String[]{"Post করুন", "Analytics দেখাও", "Comment reply", "Profile বদলাও"};
         for (final String label : chipLabels) {
             Button chip = new Button(this);
-            chip.setText(label);
+            chip.setText(ui(label));
             chip.setTextSize(13);
             chip.setAllCaps(false);
             GradientDrawable chipBg = new GradientDrawable();
@@ -4061,12 +4117,12 @@ public class MainActivity extends Activity {
 
         Button attach = roundButton("＋");
         attach.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { showAttachMenu(); }
+            public void onClick(View v) { pickChatFile(); }
         });
         inputRow.addView(attach);
 
         chatInput = new EditText(this);
-        chatInput.setHint("লিখো বা voice দাও…");
+        chatInput.setHint(tr("লিখুন বা voice দিন…","Type or use voice…"));
         chatInput.setTextSize(17);
         chatInput.setTextColor(LIGHT_TEXT);
         chatInput.setHintTextColor(HINT_TEXT);
@@ -4106,15 +4162,15 @@ public class MainActivity extends Activity {
         setContentView(root);
         renderHistory();
         if (chatList.getChildCount() == 0) {
-            addBubble("আসসালামু আলাইকুম! আমি তোমার AI agent। "
+            addBubble("আসসালামু আলাইকুম! আমি আপনার AI agent। "
                     + (platform == null
-                        ? "যেকোনো chat, সব প্ল্যাটফর্ম manage, বা browser-এ website — কী করতে চাও বলো।"
-                        : platform + " নিয়ে কী করতে চাও বলো।")
+                        ? "যেকোনো chat, সব প্ল্যাটফর্ম manage, বা browser-এ website — কী করতে চাও বলুন।"
+                        : platform + " নিয়ে কী করতে চাও বলুন।")
                     + "\n\n💡 যেকোনো message-এ long-press করলে কপি / এডিট / ডিলিট পাবে। 🎤 একবার চাপ দিলে voice চলতেই থাকবে, আবার চাপ দিলে বন্ধ।"
                     + (mcpConnected()
                         ? "\n\n🔌 MCP connected — আসল post/manage এখান থেকেই হবে।"
                         : "\n\n⚠️ MCP connect করা নেই — আসল post করতে Settings থেকে "
-                          + "MCP connect করো (Rizamo free)।"),
+                          + "MCP connect করুন (Rizamo free)।"),
                     false);
         }
     }
@@ -4133,12 +4189,12 @@ public class MainActivity extends Activity {
     }
 
     private void refreshModelPill() {
-        if (modelPill != null) modelPill.setText(modelPillLabel());
+        if (modelPill != null) modelPill.setText(ui(modelPillLabel()));
     }
 
     /** Live header status; busy=true pulses the dot. Chat bubbles stay clean. */
     private void setHeaderStatus(String msg, boolean busy) {
-        if (headerStatus != null) headerStatus.setText(msg == null ? "" : msg);
+        if (headerStatus != null) headerStatus.setText(ui(msg == null ? "" : msg));
         if (statusDot == null) return;
         statusDot.setTextColor(busy ? 0xFFFBBF24 : 0xFF4ADE80);
         if (statusPulse != null) { statusPulse.cancel(); statusPulse = null; }
@@ -4154,7 +4210,7 @@ public class MainActivity extends Activity {
 
     private Button roundButton(String label) {
         Button b = new Button(this);
-        b.setText(label);
+        b.setText(ui(label));
         b.setTextSize(18);
         b.setTextColor(Color.WHITE);
         GradientDrawable bg = new GradientDrawable();
@@ -4170,14 +4226,14 @@ public class MainActivity extends Activity {
     private void onChip(String label) {
         if (label.contains("JSON")) {
             pendingJsonMode = true;
-            chatInput.setText("আমার সব প্ল্যাটফর্মের জন্য এই সপ্তাহের action plan JSON আকারে দাও");
+            chatInput.setText("আমার সব প্ল্যাটফর্মের জন্য এই সপ্তাহের action plan JSON আকারে দিন");
             return;
         }
         String prompt;
         if (label.contains("যেকোনো")) prompt = "";
-        else if (label.contains("Website")) prompt = "Browser-এ এই website খোলো: ";
+        else if (label.contains("Website")) prompt = "Browser-এ এই website খুলুন: ";
         else if (label.contains("সবখানে")) prompt = "একটা post সব প্ল্যাটফর্মে দিতে চাই, text টা হলো: ";
-        else if (label.contains("Weekly")) prompt = "সব প্ল্যাটফর্মের weekly report দাও";
+        else if (label.contains("Weekly")) prompt = "সব প্ল্যাটফর্মের weekly report দিন";
         else if (label.contains("Best time")) prompt = "কোন প্ল্যাটফর্মে কখন post করলে best হবে?";
         else if (label.contains("Post")) prompt = "একটা post করতে চাই, text টা হলো: ";
         else if (label.contains("Analytics")) prompt = "আমার analytics/insights দেখাও";
@@ -4352,7 +4408,7 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.WRAP_CONTENT,1f));
         head.addView(t);
         Button nb=new Button(this);
-        nb.setText("＋ নতুন"); nb.setTextSize(13); nb.setAllCaps(false);
+        nb.setText(ui("＋ নতুন")); nb.setTextSize(13); nb.setAllCaps(false);
         nb.setTextColor(Color.WHITE);
         GradientDrawable nbg=new GradientDrawable();
         nbg.setColor(0xFF7C3AED); nbg.setCornerRadius(dp(14));
@@ -4399,7 +4455,7 @@ public class MainActivity extends Activity {
             title.setEllipsize(TextUtils.TruncateAt.END);
             row.addView(title);
             String plat=c.optString("platform","__ALL__");
-            String when=new SimpleDateFormat("d MMM, h:mm a",Locale.US)
+            String when=new SimpleDateFormat("d MMM, h:mm a",dateLocale())
                 .format(new Date(c.optLong("updated")));
             row.addView(text(("__ALL__".equals(plat)?"💬 Chat":plat)+" · "+when,
                 12,HINT_TEXT,false));
@@ -4410,7 +4466,7 @@ public class MainActivity extends Activity {
                     confirmDeleteConversation(c); return true; }});
             list.addView(row);
         }
-        list.addView(text("মুছতে chat-এ long-press করো",12,HINT_TEXT,false));
+        list.addView(text("মুছতে chat-এ long-press করুন",12,HINT_TEXT,false));
         sv.addView(list);
         panel.addView(sv);
         chatDrawer.addView(panel);
@@ -4497,7 +4553,7 @@ public class MainActivity extends Activity {
     }
 
     private TextView addBubble(String msg, boolean mine, int historyIndex) {
-        TextView bubble = text(msg, 16, mine ? Color.WHITE : LIGHT_TEXT, false);
+        TextView bubble = text(mine ? msg : ui(msg), 16, mine ? Color.WHITE : LIGHT_TEXT, false);
         bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(mine ? 0xFF7C3AED : CARD_COLOR);
@@ -4553,7 +4609,7 @@ public class MainActivity extends Activity {
         if (cm != null) {
             cm.setPrimaryClip(ClipData.newPlainText("ChatM Social", bubbleText(ref)));
         }
-        Toast.makeText(this, "কপি হয়েছে ✅", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this,ui( "কপি হয়েছে ✅"), Toast.LENGTH_SHORT).show();
     }
 
     /** Replaces the text part of a history turn, preserving image/function parts. */
@@ -4575,7 +4631,7 @@ public class MainActivity extends Activity {
 
     private void editMessage(final BubbleRef ref) {
         if (ref.actionCard && !ref.decided) {
-            Toast.makeText(this, "আগে Approve / বাতিল চাপ দাও", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this,ui( "আগে Approve / বাতিল চাপ দিন"), Toast.LENGTH_SHORT).show();
             return;
         }
         final boolean regenerate = ref.mine && ref.historyIndex >= 0;
@@ -4585,23 +4641,23 @@ public class MainActivity extends Activity {
         input.setMinLines(3);
         styleInput(input);
         AlertDialog.Builder b = new AlertDialog.Builder(this)
-                .setTitle("✏️ Message এডিট করো")
+                .setTitle("✏️ Message এডিট করুন")
                 .setView(input)
                 .setNegativeButton("বাতিল", null)
-                .setPositiveButton(regenerate ? "Save ও আবার পাঠাও" : "Save",
+                .setPositiveButton(regenerate ? "Save ও আবার পাঠান" : "Save",
                         new DialogInterface.OnClickListener() {
                             public void onClick(DialogInterface d, int which) {
                                 String newText = input.getText().toString().trim();
                                 if (newText.isEmpty()) {
-                                    Toast.makeText(MainActivity.this,
-                                            "খালি message হবে না", Toast.LENGTH_SHORT).show();
+                                    Toast.makeText(MainActivity.this,ui(
+                                            "খালি message হবে না"), Toast.LENGTH_SHORT).show();
                                     return;
                                 }
                                 applyEdit(ref, newText, regenerate);
                             }
                         });
         if (regenerate) {
-            b.setMessage("এই message-এর পরের সব message মুছে যাবে, AI নতুন করে উত্তর দেবে।");
+            b.setMessage(ui("এই message-এর পরের সব message মুছে যাবে, AI নতুন করে উত্তর দেবে।"));
         }
         b.show();
     }
@@ -4614,7 +4670,7 @@ public class MainActivity extends Activity {
         JSONObject turn = h.optJSONObject(ref.historyIndex);
         if (turn != null) setTurnText(turn, newText, !ref.mine);
         if (!regenerate) {
-            Toast.makeText(this, "এডিট হয়েছে ✅", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this,ui( "এডিট হয়েছে ✅"), Toast.LENGTH_SHORT).show();
             return;
         }
         // Truncate history after this turn and remove later bubbles, then regenerate.
@@ -4637,7 +4693,7 @@ public class MainActivity extends Activity {
 
     private void deleteMessage(final BubbleRef ref) {
         if (ref.actionCard && !ref.decided) {
-            Toast.makeText(this, "আগে Approve / বাতিল চাপ দাও", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this,ui( "আগে Approve / বাতিল চাপ দিন"), Toast.LENGTH_SHORT).show();
             return;
         }
         new AlertDialog.Builder(this)
@@ -4661,7 +4717,7 @@ public class MainActivity extends Activity {
                                 if (r.historyIndex > ref.historyIndex) r.historyIndex--;
                             }
                         }
-                        Toast.makeText(MainActivity.this, "ডিলিট হয়েছে 🗑️",
+                        Toast.makeText(MainActivity.this,ui( "ডিলিট হয়েছে 🗑️"),
                                 Toast.LENGTH_SHORT).show();
                     }
                 })
@@ -4672,10 +4728,122 @@ public class MainActivity extends Activity {
      * Snapshot for Gemini after edits/deletes: drop empty turns, orphan
      * functionResponses and leading model turns so context stays valid.
      */
+    /** Bare acknowledgement ("ok", "ঠিক আছে") with no real answer. */
+    static boolean isBareAck(String t) {
+        if (t == null) return true;
+        String m = t.trim().toLowerCase(Locale.US)
+                .replaceAll("[।.!?\u2026]+$", "").trim();
+        return m.isEmpty() || m.equals("ok") || m.equals("okay") || m.equals("oke")
+                || m.equals("ঠিক আছে") || m.equals("আচ্ছা") || m.equals("হুম")
+                || m.equals("হ্যাঁ") || m.equals("yes") || m.equals("done")
+                || m.equals("বুঝেছি") || m.equals("বুঝলাম") || m.equals("got it");
+    }
+    private boolean userOnlyAck() {
+        String m = lastUserMsg == null ? "" : lastUserMsg.trim();
+        return isBareAck(m) || m.equalsIgnoreCase("thanks")
+                || m.equals("ধন্যবাদ") || m.equalsIgnoreCase("thank you");
+    }
+    /**
+     * Instruction TO the assistant (remember / say it this way / correction /
+     * preference) is chat, NOT a browse command — even if it mentions a site.
+     * Only an explicit browse/open/search/play imperative overrides it.
+     */
+    private boolean isAssistantInstruction(String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(Locale.US);
+        boolean instruct = containsAny(m,
+                "মনে রাখো","মনে রাখুন","মনে রেখো","mone rakho","mone rakhun",
+                "শিখে নাও","শিখে রাখো","এভাবে বলো","এভাবে বলুন","evabe bolo",
+                "এভাবে উত্তর","আমার নাম","amar naam","amar nam","আমি পছন্দ",
+                "আমার পছন্দ","ভালো লাগে","ভালো লাগে না","সবসময়","সব সময়",
+                "কখনো","বুঝলে","বুঝলেন","bujhla","ঠিক করে নাও","ভুল বললে",
+                "এটা না","ওটা না","এর বদলে","বরং","তুমি বলবে","আপনি বলবেন",
+                "remember that","from now","always say","never say");
+        if (!instruct) return false;
+        boolean explicitBrowse = containsAny(m,
+                "browse koro","browse করুন","ব্রাউজ করো","ব্রাউজ করুন",
+                "খুলে দাও","খুলে দিন","khule dao","open koro","search koro",
+                "সার্চ করো","সার্চ করুন","চালাও","চালান","chalao","play koro");
+        return !explicitBrowse;
+    }
+    /** Live-call intent: 0=chat/instruction, 1=browse/open/search/play, 2=browser work. */
+    private int classifyLiveIntent(String msg) {
+        if (msg == null || msg.trim().isEmpty()) return 0;
+        String low0 = msg.toLowerCase(Locale.US);
+        if (containsAny(low0,"stop","thamo","থামো","থামাও","cancel","bondho",
+                "বন্ধ করো","বাদ দাও","bad dao","লাগবে না","lagbe na"))
+            return containsAny(low0,"browser","ব্রাউজার","browse","ব্রাউজ",
+                    "search","সার্চ","গান","song","video","ভিডিও") ? 1 : 0;
+        if (isAssistantInstruction(msg)) return 0;
+        String m = msg.toLowerCase(Locale.US).trim();
+        // Question about a thing/site is chat unless it also commands browse.
+        boolean question = m.endsWith("?") || containsAny(m,
+                "কি ","কী ","কেন","কিভাবে","কীভাবে","কেমন","কখন","কোথায়",
+                "ki ","keno","kivabe","kemon","kokhon","kothay","what ","why ",
+                "how ","when ","where ","which ");
+        boolean browseCmd = containsAny(m,
+                "browse","ব্রাউজ","খোলো","খুলো","খুলে","kholo","khule","open",
+                "search","সার্চ","খোঁজ","খুঁজ","chalao","চালাও","চালু","play",
+                "শোনাও","দেখাও","jao","যাও","ঢোকো","login","লগইন","visit");
+        if (question && !containsAny(m,"browse koro","ব্রাউজ করো","ব্রাউজ করুন",
+                "খুলে দাও","খুলে দিন","search koro","সার্চ করো","চালাও","chalao"))
+            return 0;
+        if (isBrowserWork(msg) && browseCmd) return 2;
+        if (browseCmd) return 1;
+        if (isBrowserWork(msg)) return 2;
+        return 0;
+    }
     private JSONArray sanitizedSnapshot(JSONArray h) {
-        // Drops unsigned/orphan/unanswered tool exchanges (edit/delete safe),
-        // keeps signed functionCall parts verbatim with thoughtSignature.
-        return GeminiClient.sanitizeContents(h, false);
+        // Drop bare-"ok" model turns: once stored, the model mimics them and
+        // keeps answering only "ok". Also drops unsigned/orphan tool
+        // exchanges, keeps signed functionCall parts verbatim.
+        JSONArray clean = new JSONArray();
+        if (h != null) for (int i = 0; i < h.length(); i++) {
+            JSONObject turn = h.optJSONObject(i);
+            if (turn == null) continue;
+            if ("model".equals(turn.optString("role"))) {
+                JSONArray parts = turn.optJSONArray("parts");
+                StringBuilder sb = new StringBuilder(); boolean hasCall = false;
+                if (parts != null) for (int j = 0; j < parts.length(); j++) {
+                    JSONObject part = parts.optJSONObject(j);
+                    if (part == null) continue;
+                    if (part.has("functionCall")) hasCall = true;
+                    sb.append(part.optString("text", ""));
+                }
+                if (!hasCall && isBareAck(sb.toString())) continue;
+            }
+            clean.put(turn);
+        }
+        return GeminiClient.sanitizeContents(clean, false);
+    }
+    /** Recent chat turns as plain text, given to the live call for context. */
+    private String recentContextText() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            JSONArray h = history();
+            int from = Math.max(0, h.length() - 12);
+            for (int i = from; i < h.length(); i++) {
+                JSONObject turn = h.optJSONObject(i);
+                if (turn == null) continue;
+                JSONArray parts = turn.optJSONArray("parts");
+                StringBuilder t = new StringBuilder();
+                if (parts != null) for (int j = 0; j < parts.length(); j++) {
+                    JSONObject part = parts.optJSONObject(j);
+                    if (part != null) t.append(part.optString("text", ""));
+                }
+                String txt = t.toString().trim();
+                if (txt.isEmpty() || isBareAck(txt)) continue;
+                if (txt.length() > 300) txt = txt.substring(0, 300);
+                sb.append("model".equals(turn.optString("role")) ? "Assistant: " : "User: ")
+                  .append(txt).append("\n");
+            }
+        } catch (Exception ignored) {}
+        try {
+            String url = browserTool == null ? "" : browserTool.currentUrl();
+            if (url != null && !url.isEmpty())
+                sb.append("Browser currently open: ").append(url).append("\n");
+        } catch (Exception ignored) {}
+        return sb.toString();
     }
 
     private void scrollChatToBottom() {
@@ -4685,10 +4853,148 @@ public class MainActivity extends Activity {
         });
     }
 
+    // ---------- Developer info + photo ----------
+    // Asked about the developer -> first info (Rifat Hossain, Rangpur,
+    // Bangladesh) + "do you want to see the developer?"; yes -> his
+    // embedded photo shows in chat (works in live call too).
+    private boolean isDeveloperQuery(String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(Locale.US).trim();
+        if (m.isEmpty()) return false;
+        boolean devWord = containsAny(m, "developer", "devoloper",
+                "ডেভেলপার", "ডেভলপার", "নির্মাতা");
+        if (devWord && (m.split("\\s+").length <= 4 || containsAny(m,
+                "কে", "ke ", "name", "নাম", "সম্পর্কে", "about", "who",
+                "কার", "কোথায়", "where", "জানতে", "info", "তথ্য", "ছবি",
+                "chobi", "photo", "pic", "দেখাও", "dekhao", "show",
+                "দেখতে", "dekhte", "বানিয়েছে", "baniyeche", "তৈরি")))
+            return true;
+        return containsAny(m,
+                "who made you", "who created you", "who developed you",
+                "who built you", "your creator", "your maker",
+                "tomake ke baniyeche", "tomake ke toiri", "apnake ke toiri",
+                "ke baniyeche tomake", "ke toiri koreche",
+                "তোমাকে কে বানিয়েছে", "তোমাকে কে তৈরি", "আপনাকে কে তৈরি",
+                "আপনাকে কে বানিয়েছে", "কে বানিয়েছে তোমাকে",
+                "কে তৈরি করেছে", "app ta ke baniyeche",
+                "অ্যাপটা কে বানিয়েছে", "chatm ke baniyeche");
+    }
+    private boolean isDeveloperPhotoRequest(String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(Locale.US).trim();
+        boolean who = containsAny(m, "developer", "devoloper", "ডেভেলপার",
+                "ডেভলপার", "rifat", "রিফাত");
+        boolean see = containsAny(m, "ছবি", "chobi", "photo", "pic",
+                "দেখাও", "dekhao", "দেখতে চাই", "dekhte chai", "show");
+        return who && see;
+    }
+    private boolean isYesReply(String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(Locale.US).trim()
+                .replaceAll("[.!?।]+$", "").trim();
+        if (containsAny(m, "দেখতে চাই", "dekhte chai", "show me",
+                "show him", "অবশ্যই", "obosshoi")) return true;
+        String[] yes = {"হ্যাঁ","হ্যা","ha","hya","yes","yeah","দেখাও",
+                "dekhao","চাই","chai","ok","okay","ঠিক আছে","ha dekhao",
+                "হ্যাঁ দেখাও","yes please","ha chai","হ্যাঁ চাই"};
+        for (String y : yes) if (m.equals(y)) return true;
+        return false;
+    }
+    private boolean isNoReply(String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(Locale.US).trim();
+        if (m.split("\\s+").length > 4) return false;
+        return m.equals("না") || m.equals("na") || m.equals("no")
+                || containsAny(m, "লাগবে না", "lagbe na", "দরকার নাই",
+                "dorkar nai", "থাক", "thak", "no thanks");
+    }
+    private String developerInfoText() {
+        return tr("আমাকে তৈরি করেছেন Rifat Hossain। তিনি রংপুর জেলা, "
+                + "বাংলাদেশের ডেভেলপার।\n\nআপনি কি ডেভেলপারকে দেখতে চান?",
+                "I was created by Rifat Hossain, a developer from Rangpur "
+                + "district, Bangladesh.\n\nWould you like to see the developer?");
+    }
+    private void showDeveloperPhoto() {
+        Bitmap bmp = BitmapFactory.decodeResource(getResources(),
+                R.drawable.developer_photo);
+        if (bmp == null) return;
+        String caption = tr("Rifat Hossain — রংপুর, বাংলাদেশ",
+                "Rifat Hossain — Rangpur, Bangladesh");
+        File dir = new File(getFilesDir(), "gen-images");
+        if (!dir.exists()) dir.mkdirs();
+        File f = new File(dir, "developer-rifat.jpg");
+        if (!f.exists()) {
+            try {
+                FileOutputStream out = new FileOutputStream(f);
+                bmp.compress(Bitmap.CompressFormat.JPEG, 92, out);
+                out.close();
+            } catch (Exception ignored) {}
+        }
+        addImageBubble(bmp, caption, f.exists() ? f : null);
+        appendModelHistory(historyKey(),
+                "[[chatm-img:developer-rifat.jpg]] " + caption);
+        if (callPanel != null) callPanel.bringToFront();
+    }
+    /** Chat: developer question / yes / no. Returns true when handled. */
+    private boolean tryDeveloperInfo(String msg) {
+        if (msg == null || msg.trim().isEmpty()) return false;
+        if (developerPhotoPending) {
+            if (isYesReply(msg) || isDeveloperPhotoRequest(msg)) {
+                developerPhotoPending = false;
+                clearPendingFile();
+                showDeveloperPhoto();
+                return true;
+            }
+            if (isNoReply(msg)) {
+                developerPhotoPending = false;
+                clearPendingFile();
+                String r = tr("ঠিক আছে।", "Okay.");
+                addBubble(r, false);
+                appendModelHistory(historyKey(), r);
+                return true;
+            }
+            developerPhotoPending = false; // new topic: normal routing
+        }
+        if (isDeveloperPhotoRequest(msg)) {
+            clearPendingFile();
+            showDeveloperPhoto();
+            return true;
+        }
+        if (isDeveloperQuery(msg)) {
+            clearPendingFile();
+            developerPhotoPending = true;
+            String r = developerInfoText();
+            addBubble(r, false);
+            appendModelHistory(historyKey(), r);
+            return true;
+        }
+        return false;
+    }
+    /** Live call: same flow; the model speaks info+ask (system context),
+     *  the app shows the photo on yes. True = no browser routing. */
+    private boolean handleLiveDeveloper(String msg) {
+        if (msg == null || msg.trim().isEmpty()) return false;
+        if (developerPhotoPending) {
+            if (isYesReply(msg) || isDeveloperPhotoRequest(msg)) {
+                developerPhotoPending = false;
+                showDeveloperPhoto();
+                return true;
+            }
+            if (isNoReply(msg)) { developerPhotoPending = false; return true; }
+            developerPhotoPending = false;
+            return false;
+        }
+        if (isDeveloperPhotoRequest(msg)) { showDeveloperPhoto(); return true; }
+        if (isDeveloperQuery(msg)) { developerPhotoPending = true; return true; }
+        return false;
+    }
+
     private void sendMessage(String msg) {
         voiceCommittedText = "";
+        if(liveCall){ callSpokenLen=0; callReplyDone=false; }
         if (chatInput != null) chatInput.setText("");
         lastUserMsg = msg == null ? "" : msg;
+        ackRetryCount = 0;
         if (!prefs.getBoolean("chips_done", false)) {
             prefs.edit().putBoolean("chips_done", true).apply();
             if (chipScrollView != null) chipScrollView.setVisibility(View.GONE);
@@ -4706,9 +5012,18 @@ public class MainActivity extends Activity {
                 inline.put("data", Base64.encodeToString(pendingImage, Base64.NO_WRAP));
                 parts.put(new JSONObject().put("inlineData", inline));
                 pendingImage = null;
-                attachLabel.setText("");
+                attachLabel.setText(ui(""));
             }
-            String histText = msg.isEmpty() ? "এই ছবিটা দেখো" : msg;
+            if (pendingFileBytes != null && pendingFileMime != null
+                    && (pendingFileMime.startsWith("audio/") || pendingFileMime.startsWith("video/")
+                        || "application/pdf".equals(pendingFileMime))) {
+                JSONObject inline = new JSONObject();
+                inline.put("mimeType", pendingFileMime);
+                inline.put("data", Base64.encodeToString(pendingFileBytes, Base64.NO_WRAP));
+                parts.put(new JSONObject().put("inlineData", inline));
+            }
+            pendingFileBytes = null;
+            String histText = msg.isEmpty() ? "এই ছবিটা দেখুন" : msg;
             if (pendingFileText != null && !pendingFileText.trim().isEmpty()) {
                 String cap = pendingFileText.length() > 30000
                         ? pendingFileText.substring(0, 30000) : pendingFileText;
@@ -4723,6 +5038,10 @@ public class MainActivity extends Activity {
             addBubble("❌ " + e.getMessage(), false);
             return;
         }
+        if (tryDeveloperInfo(msg)) return;
+        if (tryBrowserTabCommand(msg)) return;
+        if (tryVoiceChoice(msg)) return;
+        if (tryParallelTasks(msg)) return;
         if (pendingFileText != null && tryGenerateOrEditFile(msg)) return;
         if (tryExplicitGenerate(msg)) return;
         if (tryFollowUpAction(msg)) return;
@@ -4730,7 +5049,9 @@ public class MainActivity extends Activity {
         if (tryAutoBrowse(msg)) return;
         if (tryGenerateOrEditFile(msg)) return;
         clearPendingFile();
-        callGemini(0);
+        // Parallel: new message never stops a running task; each reply
+        // runs on its own thread with snapshot up to its own message.
+        callGemini(0, history().length());
     }
 
 
@@ -4813,7 +5134,7 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Short follow-up ("ekhon banao", "এখন করো", "ha koro") after any
+     * Short follow-up ("ekhon banao", "এখন করুন", "ha koro") after any
      * service discussion — image / PDF / SRT / TTS / browser / file edit —
      * re-runs the most recent such request from history. Never asks repeat.
      */
@@ -4822,9 +5143,9 @@ public class MainActivity extends Activity {
         return containsAny(m,"ছবি","ইমেজ","chobi","chhobi","image","photo","picture","ফটো","পিকচার","drawing","painting","পেইন্টিং","ওয়ালপেপার","wallpaper","পোস্টার","poster","লোগো","logo","থাম্বনেইল","thumbnail","tasveer","तस्वीर","illustration","artwork","স্কেচ","sketch","আঁকো","draw");
     }
     private boolean explicitPdf(String m){ return containsAny(m,"pdf","পিডিএফ"); }
-    // Explicit type wins over history/follow-up: "ইমেজ বানাও" must never
+    // Explicit type wins over history/follow-up: "ইমেজ বানিন" must never
     // become PDF from an earlier PDF request, and vice versa. Negation
-    // ("PDF না, ছবি বানাও" / "ছবি না, PDF বানাও") picks the affirmed type.
+    // ("PDF না, ছবি বানিন" / "ছবি না, PDF বানিন") picks the affirmed type.
     private boolean tryExplicitGenerate(String msg){
         if(msg==null) return false;
         String m=msg.toLowerCase(Locale.US).trim();
@@ -4838,12 +5159,558 @@ public class MainActivity extends Activity {
             if(pdfNo && !imgNo) return tryGenerateImage(msg);
             if(imgNo && !pdfNo) return tryGenerateOrEditFile(msg);
             // Both named, no negation: type closest to the make-word wins,
-            // e.g. "পাখির ছবি দিয়ে PDF বানাও"=PDF, "PDF এর জন্য ছবি বানাও"=image.
+            // e.g. "পাখির ছবি দিয়ে PDF বানিন"=PDF, "PDF এর জন্য ছবি বানিন"=image.
             int imgPos=Math.max(m.lastIndexOf("ছবি"),Math.max(m.lastIndexOf("ইমেজ"),m.lastIndexOf("image")));
             int pdfPos=Math.max(m.lastIndexOf("pdf"),m.lastIndexOf("পিডিএফ"));
             return imgPos>pdfPos ? tryGenerateImage(msg) : tryGenerateOrEditFile(msg);
         }
         return img ? tryGenerateImage(msg) : tryGenerateOrEditFile(msg);
+    }
+
+
+    // ---------- v4.8: parallel tasks, live voice ----------
+    private boolean tryParallelTasks(final String msg){
+        if(msg==null) return false;
+        String m=msg.toLowerCase(Locale.US);
+        if(!containsAny(m," এবং "," আর "," and ",";","একসাথে","eksathe","সাথে ")) return false;
+        int kinds=0;
+        if(explicitImage(m)) kinds++;
+        if(explicitPdf(m)) kinds++;
+        if(containsAny(m,"srt","সাবটাইটেল")) kinds++;
+        if(containsAny(m,"tts","voiceover","ভয়েসওভার")) kinds++;
+        if(containsAny(m,"post","পোস্ট","caption","ক্যাপশন")) kinds++;
+        if(kinds<2) return false;
+        addBubble(tr("⚡ একসাথে "+kinds+"টা কাজ শুরু করলাম…","⚡ Started "+kinds+" tasks together…"),false);
+        final String[] parts=msg.split("(?i)\\s+(?:এবং|আর|and)\\s+|;");
+        for(final String part:parts){
+            final String sub=part.trim(); if(sub.isEmpty()) continue;
+            String low=sub.toLowerCase(Locale.US);
+            if(explicitImage(low) && !explicitPdf(low)){ tryGenerateImage(sub.contains("বানাও")||low.contains("make")?sub:"ছবি বানিন "+sub); }
+            else if(explicitPdf(low)){ generateFile(sub,"pdf",null,""); }
+            else if(containsAny(low,"srt","সাবটাইটেল")){ generateFile(sub,"srt",null,""); }
+            else if(containsAny(low,"tts","voiceover","ভয়েসওভার")){ generateFile(sub,"wav",null,""); }
+            else if(containsAny(low,"post","পোস্ট","caption","ক্যাপশন")){
+                final TextView t=addBubble("📝 Post caption বানাচ্ছি… 0%",false); animatePercent(t,"📝 Post caption বানাচ্ছি…");
+                new Thread(new Runnable(){public void run(){try{
+                    String cap=new GeminiClient(prefs.getString("gemini_model","auto"),prefs.getString("last_working_model",""))
+                      .generateText("Write a social post caption+hashtags for: "+sub+" Reply in "+(isEn()?"English":"Bengali"),"You write social captions.");
+                    final String out="📝 "+cap.trim()+"\n\n"+tr("(Publish করতে বললেই approval নিয়ে post করব)","(Say publish and I will ask approval first)");
+                    runOnUiThread(new Runnable(){public void run(){t.setText(out);}});
+                    appendModelHistory(historyKey(),out);
+                }catch(final Exception e){runOnUiThread(new Runnable(){public void run(){t.setText("❌ "+e.getMessage());}});}}}).start();
+            } else {
+                final TextView t=addBubble("💬 …",false);
+                new Thread(new Runnable(){public void run(){try{
+                    String ans=new GeminiClient(prefs.getString("gemini_model","auto"),prefs.getString("last_working_model",""))
+                      .generateText(sub,"Reply in "+(isEn()?"English":"Bengali"));
+                    runOnUiThread(new Runnable(){public void run(){t.setText(ans.trim());}});
+                }catch(final Exception e){runOnUiThread(new Runnable(){public void run(){t.setText("❌ "+e.getMessage());}});}}}).start();
+            }
+        }
+        return true;
+    }
+    // Voice/chat: "next tab", "ট্যাব বদলাও", "tab 2", "youtube tab-e jao"
+    // switches the browser tab itself, automatically.
+    private boolean tryBrowserTabCommand(String msg){
+        if(msg==null) return false;
+        String m=msg.toLowerCase(Locale.US);
+        boolean tabWord=containsAny(m,"tab","ট্যাব","tabe","ট্যাবে");
+        boolean switchWord=containsAny(m,"next","previous","prev","change","switch",
+            "বদল","পরের","আগের","porer","ager","bodla","jao","যাও","খোলো","kholo","open");
+        if(!tabWord || !switchWord) return false;
+        if(containsAny(m,"new tab","নতুন ট্যাব","notun tab")) return false; // new tab: normal path
+        String r=browser().switchTabByCommand(msg);
+        addBubble(r,false);
+        if(liveCall) speakLive(r.replace("🌐","").trim());
+        return true;
+    }
+    private boolean tryVoiceChoice(String msg){
+        if(msg==null) return false;
+        String m=msg.toLowerCase(Locale.US);
+        String[] voices={"charon","kore","puck","aoede","fenrir","zephyr","leda","orus","sulafat"};
+        for(String v:voices){ if(m.contains(v) && containsAny(m,"voice","ভয়েস","কণ্ঠ","call","কল")){
+            prefs.edit().putString("live_voice",v.substring(0,1).toUpperCase(Locale.US)+v.substring(1)).putBoolean("live_voice_explicit",true).apply();
+            addBubble(tr("🎙️ Voice বদলে ","🎙️ Voice changed to ")+prefs.getString("live_voice","Charon")+tr(" করা হয়েছে। 📞 চাপ দিয়ে live call শুরু করুন।",". Tap 📞 to start live call."),false);
+            return true;
+        }}
+        if(containsAny(m,"live call","ভয়েস কল","voice call","কল করুন","call koro")){ showLiveCall(); return true; }
+        return false;
+    }
+    // Small floating call card: only minimize + end-call. Minimize hides
+    // everything (call keeps running); tapping the Chat header call icon
+    // brings the card back. Speech shows instantly as a chat bubble.
+    private void showLiveCall(){
+        if(callPanel!=null){ setCallMinimized(false); callPanel.bringToFront(); return; }
+        liveCall=true; callMuted=false; callMinimized=false;
+        callSpokenLen=0; callUtterPending=0; callReplyDone=false;
+        // Warm female Gemini Live voice by default (Aoede).
+        if(!prefs.getBoolean("live_voice_explicit",false)){
+            prefs.edit().putString("live_voice","Aoede").apply();
+        }
+        callStartMs=System.currentTimeMillis();
+        final LinearLayout panel=new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        GradientDrawable bg=new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+            new int[]{0xF22E2160,0xF21B1240});
+        bg.setCornerRadius(dp(22)); bg.setStroke(dp(1),0xFF6D5BD0);
+        panel.setBackground(bg); panel.setElevation(dp(14));
+        panel.setPadding(dp(12),dp(8),dp(12),dp(10));
+        // drag handle
+        View handle=new View(this);
+        GradientDrawable hg=new GradientDrawable();
+        hg.setColor(0xFF8B7FD8); hg.setCornerRadius(dp(2));
+        handle.setBackground(hg);
+        LinearLayout.LayoutParams hlp=new LinearLayout.LayoutParams(dp(36),dp(4));
+        hlp.setMargins(0,0,0,dp(8)); handle.setLayoutParams(hlp);
+        panel.addView(handle);
+        // timer + tiny waveform
+        callTimerView=text("00:00",13,0xFF4ADE80,true);
+        callTimerView.setGravity(Gravity.CENTER);
+        panel.addView(callTimerView);
+        LinearLayout wave=new LinearLayout(this);
+        wave.setOrientation(LinearLayout.HORIZONTAL); wave.setGravity(Gravity.CENTER);
+        wave.setPadding(0,dp(3),0,dp(8));
+        callWaveBars=new View[7];
+        for(int i=0;i<7;i++){
+            View bar=new View(this);
+            GradientDrawable bb=new GradientDrawable();
+            bb.setColor(i%2==0?0xFF22D3EE:0xFFA78BFA); bb.setCornerRadius(dp(3));
+            bar.setBackground(bb);
+            LinearLayout.LayoutParams blp=new LinearLayout.LayoutParams(dp(4),dp(12));
+            blp.setMargins(dp(2),0,dp(2),0); bar.setLayoutParams(blp);
+            callWaveBars[i]=bar; wave.addView(bar);
+        }
+        panel.addView(wave);
+        // only three options: mute/unmute | minimize | end call
+        LinearLayout row=new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL); row.setGravity(Gravity.CENTER);
+        final TextView muteBtn=callControl("\uD83C\uDFA4",0xFF3B2E7A);
+        muteBtn.setTextSize(15);
+        muteBtn.setOnClickListener(new View.OnClickListener(){public void onClick(View v){
+            callMuted = !callMuted;
+            if (geminiLive != null) geminiLive.setMuted(callMuted);
+            muteBtn.setText(callMuted ? "\uD83D\uDD07" : "\uD83C\uDFA4");
+            GradientDrawable g=new GradientDrawable(); g.setShape(GradientDrawable.OVAL);
+            g.setColor(callMuted ? 0xFFDC2626 : 0xFF3B2E7A);
+            g.setStroke(dp(1),0xFF6D5BD0); muteBtn.setBackground(g);
+        }});
+        row.addView(muteBtn);
+        TextView minBtn=callControl("\u2013",0xFF3B2E7A);
+        minBtn.setOnClickListener(new View.OnClickListener(){public void onClick(View v){ setCallMinimized(true); }});
+        row.addView(minBtn);
+        TextView endBtn=callControl("\u260E",0xFFDC2626);
+        endBtn.setRotation(135f);
+        endBtn.setOnClickListener(new View.OnClickListener(){public void onClick(View v){ endLiveCall(); }});
+        row.addView(endBtn);
+        panel.addView(row);
+        callPanel=panel;
+        makeDraggable(panel);
+        FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(dp(216),ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity=Gravity.TOP|Gravity.END;
+        lp.setMargins(dp(12),dp(84),dp(12),dp(12));
+        ((ViewGroup)getWindow().getDecorView()).addView(panel,lp);
+        startCallTick();
+        startGeminiLive();
+    }
+    // Real Gemini Live: server WebSocket proxy, native audio in/out,
+    // transcripts shown instantly as chat bubbles.
+    private void startGeminiLive(){
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            livePendingPermission = true;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO);
+            return;
+        }
+        stopVoice(); if (tts != null) tts.stop();
+        liveUserText.setLength(0); liveModelText.setLength(0); liveActionHandled=false;
+        liveUserBubble = null; liveModelBubble = null;
+        String voice = prefs.getString("live_voice", "Aoede");
+        String lang = isEn() ? "en-US" : "bn-BD";
+        geminiLive = new GeminiLiveClient(this, new GeminiLiveClient.Listener() {
+            public void onReady(String model) {}
+            public void onInputText(final String text, boolean finished) {
+                runOnUiThread(new Runnable(){ public void run(){
+                    if (!liveCall || text == null || text.isEmpty()) return;
+                    liveUserText.append(text);
+                    String shown = liveUserText.toString().trim();
+                    if (shown.isEmpty()) return;
+                    if (liveUserBubble == null || liveUserBubble.getParent() != chatList) {
+                        liveUserBubble = addBubble(shown, true);
+                    } else { liveUserBubble.setText(shown); scrollChatToBottom(); }
+                    // Live call must run the same intent routing as chat:
+                    // spoken "browse koro / YouTube kholo" opens the browser
+                    // immediately, not just a spoken reply.
+                    if (finished && !liveActionHandled && handleLiveDeveloper(shown)) {
+                        liveActionHandled = true;
+                        if (callPanel != null) callPanel.bringToFront();
+                    } else if (finished && !liveActionHandled) {
+                        int intent = classifyLiveIntent(shown);
+                        if (intent == 1 && (tryBrowserTabCommand(shown) || tryAutoBrowse(shown))) {
+                            liveActionHandled = true;
+                            if (callPanel != null) callPanel.bringToFront();
+                        } else if (intent == 2) {
+                            // Full browser work (click/scroll/type/read/submit):
+                            // run the tool loop after this live turn.
+                            liveBrowserWorkPending = shown;
+                            liveActionHandled = true;
+                        }
+                    }
+                }});
+            }
+            public void onOutputText(final String text, boolean finished) { liveModelSpeaking=true;
+                runOnUiThread(new Runnable(){ public void run(){
+                    if (!liveCall || text == null || text.isEmpty()) return;
+                    liveModelText.append(text);
+                    String shown = liveModelText.toString().trim();
+                    if (shown.isEmpty()) return;
+                    if (liveModelBubble == null || liveModelBubble.getParent() != chatList) {
+                        liveModelBubble = addBubble(shown, false);
+                    } else { liveModelBubble.setText(shown); scrollChatToBottom(); }
+                }});
+            }
+            public void onTurnComplete() {
+                runOnUiThread(new Runnable(){ public void run(){ finishLiveTurn(); }});
+            }
+            public void onInterrupted() {}
+            public void onModelAudio() {
+                // AI started speaking: stop the phone recognizer so it
+                // neither hears the AI nor breaks hardware echo cancel
+                // as a second microphone consumer.
+                runOnUiThread(new Runnable(){ public void run(){
+                    liveModelSpeaking = true;
+                    pauseLiveInstantTranscript();
+                }});
+            }
+            public void onError(final String message) {
+                runOnUiThread(new Runnable(){ public void run(){
+                    if (liveCall) addBubble("❌ " + ui(message), false);
+                }});
+            }
+            public void onClosed() {}
+        });
+        geminiLive.setMuted(callMuted);
+        // Background: microphone foreground service keeps the call alive
+        // after leaving the app (notification tap returns, End stops).
+        LiveCallService.endAction = new Runnable() { public void run() {
+            runOnUiThread(new Runnable() { public void run() { endLiveCall(); } });
+        } };
+        LiveCallService.start(this);
+        geminiLive.start(voice, lang, GeminiClient.userId, recentContextText()
+            + "\nDEVELOPER: If asked who created/developed you or about the developer, FIRST say: "
+            + "Rifat Hossain, from Rangpur district, Bangladesh. THEN ask: "
+            + (isEn() ? "Would you like to see the developer?"
+                      : "আপনি কি ডেভেলপারকে দেখতে চান?")
+            + " If the user says yes, the app itself shows his photo in chat; "
+            + "briefly say here he is. Never say you cannot show the photo.\n");
+        startLiveInstantTranscript();
+    }
+
+    // Instant transcript: phone recognizer partials show words in chat
+    // immediately while speaking; Gemini transcript (authoritative)
+    // replaces them when it arrives. If the recognizer fails on this
+    // phone, it disables itself and Gemini transcript still shows.
+    private void startLiveInstantTranscript(){
+        if(!liveCall || callMuted || liveModelSpeaking || liveRecErrors>=3) return;
+        if(!SpeechRecognizer.isRecognitionAvailable(this)) return;
+        try{
+            if(liveRecognizer==null)
+                liveRecognizer=SpeechRecognizer.createSpeechRecognizer(this);
+            liveRecognizer.setRecognitionListener(new RecognitionListener(){
+                public void onReadyForSpeech(Bundle p){}
+                public void onBeginningOfSpeech(){}
+                public void onRmsChanged(float v){}
+                public void onBufferReceived(byte[] b){}
+                public void onEndOfSpeech(){}
+                public void onError(int e){
+                    if(!liveCall || liveModelSpeaking) return;
+                    liveRecErrors++;
+                    if(liveRecErrors<3) mainHandler.postDelayed(new Runnable(){
+                        public void run(){ startLiveInstantTranscript(); }},600);
+                }
+                public void onResults(Bundle r){
+                    if(!liveCall || liveModelSpeaking) return;
+                    liveRecErrors=0;
+                    ArrayList<String> m=r==null?null:r.getStringArrayList(
+                        SpeechRecognizer.RESULTS_RECOGNITION);
+                    if(m!=null && !m.isEmpty() && !liveModelSpeaking)
+                        showInstantLiveText(m.get(0), true);
+                    mainHandler.postDelayed(new Runnable(){
+                        public void run(){ startLiveInstantTranscript(); }},350);
+                }
+                public void onPartialResults(Bundle r){
+                    if(!liveCall || liveModelSpeaking) return;
+                    ArrayList<String> m=r==null?null:r.getStringArrayList(
+                        SpeechRecognizer.RESULTS_RECOGNITION);
+                    if(m!=null && !m.isEmpty()) showInstantLiveText(m.get(0), false);
+                }
+                public void onEvent(int t, Bundle p){}
+            });
+            Intent i=new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            String loc=isEn()?"en-US":"bn-BD";
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE,loc);
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE,loc);
+            i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS,true);
+            i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS,1);
+            i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,700L);
+            i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,700L);
+            i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE,getPackageName());
+            liveRecognizer.startListening(i);
+        }catch(Exception e){ liveRecErrors++; }
+    }
+    private void showInstantLiveText(String t, boolean finished){
+        if(t==null) return;
+        final String shown=t.trim();
+        if(shown.isEmpty()) return;
+        // Gemini transcript already arrived: it wins, don't overwrite.
+        if(liveUserText.length()>0) return;
+        if(liveUserBubble==null || liveUserBubble.getParent()!=chatList)
+            liveUserBubble=addBubble(shown,true);
+        else { liveUserBubble.setText(shown); scrollChatToBottom(); }
+        if(finished && !liveActionHandled && handleLiveDeveloper(shown)){
+            liveActionHandled=true;
+            if(callPanel!=null) callPanel.bringToFront();
+        } else if(finished && !liveActionHandled && classifyLiveIntent(shown) == 1
+                && (tryBrowserTabCommand(shown) || tryAutoBrowse(shown))){
+            liveActionHandled=true;
+            if(callPanel!=null) callPanel.bringToFront();
+        }
+    }
+    private void pauseLiveInstantTranscript(){
+        try{ if(liveRecognizer!=null) liveRecognizer.cancel(); }catch(Exception ignored){}
+        try{ if(liveRecognizer!=null) liveRecognizer.destroy(); }catch(Exception ignored){}
+        liveRecognizer=null;
+    }
+    private void stopLiveInstantTranscript(){
+        try{ if(liveRecognizer!=null) liveRecognizer.cancel(); }catch(Exception ignored){}
+        try{ if(liveRecognizer!=null) liveRecognizer.destroy(); }catch(Exception ignored){}
+        liveRecognizer=null; liveRecErrors=0; liveModelSpeaking=false;
+    }
+    private void finishLiveTurn(){
+        String user = punctuate(liveUserText.toString().trim());
+        String model = liveModelText.toString().trim();
+        if (!user.isEmpty()) {
+            if (liveUserBubble != null) liveUserBubble.setText(user);
+            try {
+                JSONObject turn = new JSONObject();
+                turn.put("role", "user");
+                turn.put("parts", new JSONArray().put(new JSONObject().put("text", user)));
+                history().put(turn); touchConversation(user);
+            } catch (Exception ignored) {}
+        }
+        int liveIntent = classifyLiveIntent(user);
+        if (!liveActionHandled && !user.isEmpty() && liveIntent == 1
+                && (tryBrowserTabCommand(user) || tryAutoBrowse(user))) {
+            liveActionHandled = true;
+            if (callPanel != null) callPanel.bringToFront();
+        }
+        if (!liveActionHandled && !user.isEmpty() && liveIntent == 2) {
+            liveBrowserWorkPending = user; liveActionHandled = true;
+        }
+        if (developerPhotoPending && isDeveloperQuery(user)
+                && !containsAny(model.toLowerCase(Locale.US),
+                    "দেখতে চান","want to see","dekhte chan","দেখবেন")) {
+            addBubble(tr("আপনি কি ডেভেলপারকে দেখতে চান?",
+                    "Would you like to see the developer?"), false);
+        }
+        if (!model.isEmpty()) appendModelHistory(historyKey(), model);
+        if (!user.isEmpty() || !model.isEmpty()) saveConversations();
+        liveUserText.setLength(0); liveModelText.setLength(0); liveActionHandled=false; liveModelSpeaking=false;
+        liveUserBubble = null; liveModelBubble = null;
+        // Restart instant transcript once the speaker tail is gone.
+        mainHandler.postDelayed(new Runnable(){ public void run(){
+            if (liveCall && !liveModelSpeaking) startLiveInstantTranscript();
+        }}, 900);
+        if (!liveBrowserWorkPending.isEmpty()) {
+            liveBrowserWorkPending = "";
+            lastUserMsg = user; ackRetryCount = 0;
+            if (callPanel != null) callPanel.bringToFront();
+            callGemini(0, history().length()); // browser_* tool loop, full work
+        }
+    }
+    private boolean isBrowserWork(String msg){
+        if(msg==null) return false;
+        String m=msg.toLowerCase(Locale.US);
+        return containsAny(m,"click","scroll","type","write in","fill","submit",
+            "read the page","page poro","পেজ পড়","ক্লিক","স্ক্রল","লিখে দাও","লিখুন",
+            "ফর্ম","back jao","পেছনে যাও","browser e","ব্রাউজারে","website e giye",
+            "ওয়েবসাইটে গিয়ে","browse kore","ব্রাউজ করে","check kore dekho",
+            "দেখে বলো","dekhe bolo","download koro","ডাউনলোড করো");
+    }
+    private TextView callControl(String glyph,int color){
+        TextView b=text(glyph,17,Color.WHITE,true); b.setGravity(Gravity.CENTER);
+        GradientDrawable g=new GradientDrawable(); g.setShape(GradientDrawable.OVAL); g.setColor(color);
+        g.setStroke(dp(1),0xFF6D5BD0); b.setBackground(g); b.setElevation(dp(3));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(46),dp(46));
+        lp.setMargins(dp(8),0,dp(8),0); b.setLayoutParams(lp);
+        return b;
+    }
+    private void setCallStatus(String s,int color){ /* small card: no status text */ }
+    private void setCallMinimized(boolean min){
+        if(callPanel==null) return;
+        callMinimized=min;
+        // Minimize = nothing visible at all; call keeps running.
+        // Tapping the Chat header call icon shows the card again.
+        callPanel.setVisibility(min?View.GONE:View.VISIBLE);
+    }
+    private void clearCallLiveBubble(){
+        if(callLiveBubble!=null && callLiveBubble.getParent()!=null)
+            ((ViewGroup)callLiveBubble.getParent()).removeView(callLiveBubble);
+        callLiveBubble=null;
+    }
+    private void showCallLiveText(String partial){
+        if(chatList==null || partial==null || partial.trim().isEmpty()) return;
+        if(callLiveBubble==null || callLiveBubble.getParent()!=chatList){
+            clearCallLiveBubble();
+            callLiveBubble=addBubble(partial.trim(),true);
+            callLiveBubble.setAlpha(0.75f);
+        } else {
+            callLiveBubble.setText(partial.trim());
+        }
+        scrollChatToBottom();
+    }
+    private void endLiveCall(){
+        liveCall=false; callMuted=false; callMinimized=false;
+        LiveCallService.stop(this);
+        clearCallLiveBubble();
+        if (geminiLive != null) { geminiLive.stop(); geminiLive = null; }
+        stopLiveInstantTranscript();
+        liveUserBubble = null; liveModelBubble = null;
+        liveUserText.setLength(0); liveModelText.setLength(0);
+        stopVoice(); if(tts!=null) tts.stop();
+        callUtterPending=0;
+        if(callTick!=null) mainHandler.removeCallbacks(callTick);
+        if(callPanel!=null && callPanel.getParent()!=null)
+            ((ViewGroup)callPanel.getParent()).removeView(callPanel);
+        callPanel=null; callTimerView=null; callWaveBars=null;
+    }
+    private void startCallTick(){
+        if(callTick!=null) mainHandler.removeCallbacks(callTick);
+        callTick=new Runnable(){ public void run(){
+            if(callPanel==null) return;
+            long sec=(System.currentTimeMillis()-callStartMs)/1000;
+            if(callTimerView!=null) callTimerView.setText(
+                String.format(Locale.US,"%02d:%02d",sec/60,sec%60));
+            if(callWaveBars!=null && !callMinimized){
+                for(int i=0;i<callWaveBars.length;i++){
+                    float ph=(float)Math.abs(Math.sin((System.currentTimeMillis()/180.0)+i*0.9));
+                    View bar=callWaveBars[i];
+                    LinearLayout.LayoutParams blp=(LinearLayout.LayoutParams)bar.getLayoutParams();
+                    blp.height=dp(6)+(int)(dp(16)*ph);
+                    bar.setLayoutParams(blp);
+                }
+            }
+            mainHandler.postDelayed(this,180);
+        }};
+        mainHandler.post(callTick);
+    }
+    private void makeDraggable(final View panel){
+        panel.setOnTouchListener(new View.OnTouchListener(){
+            float downX,downY,startX,startY;
+            public boolean onTouch(View v,MotionEvent e){
+                ViewGroup parent=(ViewGroup)v.getParent();
+                if(parent==null) return false;
+                switch(e.getActionMasked()){
+                    case MotionEvent.ACTION_DOWN:
+                        downX=e.getRawX(); downY=e.getRawY();
+                        startX=v.getX(); startY=v.getY(); return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float nx=startX+(e.getRawX()-downX), ny=startY+(e.getRawY()-downY);
+                        nx=Math.max(0,Math.min(nx,parent.getWidth()-v.getWidth()));
+                        ny=Math.max(0,Math.min(ny,parent.getHeight()-v.getHeight()));
+                        v.setX(nx); v.setY(ny); return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        float targetX=(v.getX()+v.getWidth()/2f<parent.getWidth()/2f)
+                            ? dp(10) : parent.getWidth()-v.getWidth()-dp(10);
+                        v.animate().x(targetX).setDuration(180).start();
+                        return true;
+                }
+                return false;
+            }
+        });
+    }
+    // Warm female Bengali voice: pick phone TTS female bn voice if present,
+    // gentle pitch/rate. (Exact Muse voice cannot be copied into the app.)
+    private void applyWarmVoice(){
+        if(tts==null) return;
+        Locale loc=isEn()?Locale.US:new Locale("bn","BD");
+        tts.setLanguage(loc);
+        try{
+            Voice best=null; int bestScore=-1;
+            if(tts.getVoices()!=null) for(Voice v:tts.getVoices()){
+                if(v.getLocale()==null) continue;
+                String lang=v.getLocale().getLanguage();
+                if(!lang.equals(loc.getLanguage())) continue;
+                String info=(v.getName()+" "+v.getFeatures()).toLowerCase(Locale.US);
+                int score=0;
+                if(info.contains("female")||info.contains("woman")) score+=4;
+                if(v.getLocale().getCountry().equals(loc.getCountry())) score+=2;
+                if(!v.isNetworkConnectionRequired()) score+=1;
+                if(score>bestScore){bestScore=score;best=v;}
+            }
+            if(best!=null) tts.setVoice(best);
+        }catch(Exception ignored){}
+        String v=prefs.getString("live_voice","Kore");
+        float pitch=1.12f,rate=0.98f; // warm female default (Kore/Aoede/Leda)
+        if("Charon".equals(v)||"Fenrir".equals(v)||"Orus".equals(v)){pitch=0.8f;rate=1f;}
+        else if("Puck".equals(v)){pitch=1.05f;rate=1.05f;}
+        else if("Aoede".equals(v)){pitch=1.2f;}
+        tts.setPitch(pitch); tts.setSpeechRate(rate);
+    }
+    private void resumeCallListening(){
+        // Real Gemini Live call: mic is owned by GeminiLiveClient.
+        // Never start chat voice dictation during a call.
+    }
+    // Speak streamed reply sentence-by-sentence for fast first audio.
+    private void speakLiveStream(String full, boolean done){
+        if (geminiLive != null) return; // Live audio comes from Gemini, not TTS
+        if(full==null) full="";
+        if(done) callReplyDone=true;
+        String rest=full.substring(Math.min(callSpokenLen,full.length()));
+        while(true){
+            int cut=-1;
+            for(int i=0;i<rest.length();i++){
+                char c=rest.charAt(i);
+                if((c=='\u0964'||c=='.'||c=='!'||c=='?'||c=='\n') && i>=8){cut=i+1;break;}
+            }
+            if(cut<0) break;
+            String sentence=rest.substring(0,cut).trim();
+            callSpokenLen+=cut; rest=rest.substring(cut);
+            if(!sentence.isEmpty()) speakLiveChunk(sentence);
+        }
+        if(done){
+            String tail=rest.trim();
+            callSpokenLen=full.length();
+            if(!tail.isEmpty()) speakLiveChunk(tail);
+            else resumeCallListening();
+        }
+    }
+    private void speakLive(final String text){ speakLiveStream(text,true); }
+    private void speakLiveChunk(final String raw){
+        if (geminiLive != null) return;
+        final String clean=raw.replaceAll("[#*_`>]","").trim();
+        if(clean.isEmpty()){ resumeCallListening(); return; }
+        if(tts==null){ tts=new TextToSpeech(this,new TextToSpeech.OnInitListener(){
+            public void onInit(int st){ttsReady=st==TextToSpeech.SUCCESS; if(ttsReady)speakLiveChunk(clean);}}); return; }
+        if(!ttsReady){ mainHandler.postDelayed(new Runnable(){public void run(){
+            if(liveCall) speakLiveChunk(clean);}},300); return; }
+        applyWarmVoice();
+        stopVoice(); // don't hear own voice
+        tts.setOnUtteranceProgressListener(new UtteranceProgressListener(){
+            public void onStart(String id){}
+            public void onDone(String id){runOnUiThread(new Runnable(){public void run(){
+                callUtterPending=Math.max(0,callUtterPending-1);
+                if(callReplyDone) resumeCallListening();}});}
+            public void onError(String id){runOnUiThread(new Runnable(){public void run(){
+                callUtterPending=Math.max(0,callUtterPending-1);
+                if(callReplyDone) resumeCallListening();}});}
+        });
+        callUtterPending++;
+        tts.speak(clean.length()>900?clean.substring(0,900):clean,
+            TextToSpeech.QUEUE_ADD,null,"live-"+System.nanoTime());
     }
 
     private boolean tryFollowUpAction(String msg) {
@@ -4852,8 +5719,7 @@ public class MainActivity extends Activity {
         if (m.isEmpty() || m.split("\\s+").length > 5) return false;
         boolean doWord = containsAny(m, "banao","banaw","বানাও","koro","করো",
                 "korো","karo","dao","দাও","chalao","চালাও","chalu","চালু",
-                "start","শুরু","make","create","generate","do it","ha ","হ্যাঁ",
-                "yes","ok","ঠিক আছে","ekhon","এখন","abhi","अभी","करो","बनाओ");
+                "start","শুরু","make","create","generate","do it","ekhon","এখন","abhi","अभी","करो","बनाओ");
         if (!doWord) return false;
         // Specific request already: normal paths handle it.
         if (containsAny(m,"ছবি","ইমেজ","chobi","image","photo","picture","pdf","srt","tts","পিডিএফ",
@@ -4884,7 +5750,7 @@ public class MainActivity extends Activity {
                 boolean file = containsAny(low,"pdf","পিডিএফ","srt","subtitle",
                         "সাবটাইটেল","tts","voiceover","ভয়েসওভার","mp3","wav",
                         "text file","টেক্সট ফাইল",".txt",".md",".csv",".json");
-                boolean edit = containsAny(low,"edit","fix","ঠিক করো","ঠিক করে",
+                boolean edit = containsAny(low,"edit","fix","ঠিক করুন","ঠিক করে",
                         "রেখে","rekhe","বদলাও","পরিবর্তন","thik koro")
                         && containsAny(low,"file","ফাইল","এটা","eta","আগের",
                         "ager","ওই","srt","pdf","txt","অংশ");
@@ -4905,7 +5771,7 @@ public class MainActivity extends Activity {
             }
             // Image discussed only in model text (e.g. suggestion/refusal).
             String subj = recentImageSubject();
-            if (subj != null) return tryGenerateImage("ছবি বানাও: " + subj);
+            if (subj != null) return tryGenerateImage("ছবি বানিন: " + subj);
         } catch (Exception ignored) {}
         return false;
     }
@@ -4914,7 +5780,7 @@ public class MainActivity extends Activity {
         if (msg == null) return false;
         String m = msg.toLowerCase(Locale.US).trim();
         if (m.isEmpty()) return false;
-        boolean edit = containsAny(m, "edit", "fix", "ঠিক করো", "ঠিক করে",
+        boolean edit = containsAny(m, "edit", "fix", "ঠিক করুন", "ঠিক করে",
                 "পরিবর্তন", "বদলাও", "বদলে", "রেখে", "rekhe", "keep", "change",
                 "সংশোধন", "edit koro", "thik koro");
         boolean make = containsAny(m, "বানাও", "বানিয়ে", "তৈরি", "generate",
@@ -4925,8 +5791,8 @@ public class MainActivity extends Activity {
         if (containsAny(m, "pdf", "পিডিএফ")) type = "pdf";
         else if (containsAny(m, "srt", "subtitle", "সাবটাইটেল", "সাব টাইটেল")) type = "srt";
         else if (containsAny(m, "tts", "text to speech", "voiceover", "voice over",
-                "ভয়েসওভার", "অডিও বানাও", "audio banaw", "mp3", "wav",
-                "কণ্ঠে পড়ো", "পড়ে শোনাও", "voice banaw")) type = "wav";
+                "ভয়েসওভার", "অডিও বানিন", "audio banaw", "mp3", "wav",
+                "কণ্ঠে পড়ো", "পড়ে শোনিন", "voice banaw")) type = "wav";
         else if (containsAny(m, ".txt", "text file", "টেক্সট ফাইল")) type = "txt";
         else if (containsAny(m, ".md", "markdown file")) type = "md";
         else if (containsAny(m, ".csv", "csv file")) type = "csv";
@@ -4948,7 +5814,7 @@ public class MainActivity extends Activity {
         }
         if (edit && containsAny(m, "file", "ফাইল") && !hasPending
                 && lastGeneratedText() == null) {
-            addBubble("📎 আগে file-টা attach করো (＋ বাটন), তারপর বলো কোন অংশটা রেখে বাকিটা ঠিক করব।", false);
+            addBubble("📎 আগে file-টা attach করুন (＋ বাটন), তারপর বলুন কোন অংশটা রেখে বাকিটা ঠিক করব।", false);
             return true;
         }
         if (type == null || !make) return false;
@@ -4962,7 +5828,7 @@ public class MainActivity extends Activity {
 
     private void clearPendingFile() {
         pendingFileText = null; pendingFileName = ""; pendingFileMime = "";
-        if (attachLabel != null && pendingImage == null) attachLabel.setText("");
+        if (attachLabel != null && pendingImage == null) attachLabel.setText(ui(""));
     }
 
     private String inlineContent(String msg) {
@@ -5011,10 +5877,10 @@ public class MainActivity extends Activity {
                 File f = writeGeneratedFile(type, finalContent, msg);
                 rememberGenerated(f, finalContent);
                 showGeneratedFile(f, type, histKey, typing,
-                        "✅ " + type.toUpperCase(Locale.US) + " তৈরি — raw file, Download করো");
+                        "✅ " + type.toUpperCase(Locale.US) + " তৈরি — raw file, Download করুন");
             } catch (final Exception e) {
                 runOnUiThread(new Runnable() { public void run() {
-                    typing.setText("❌ File বানানো গেল না: " + e.getMessage());
+                    typing.setText(ui("❌ File বানানো গেল না: " + e.getMessage()));
                     setHeaderStatus("File হয়নি", false);
                 }});
             }
@@ -5046,10 +5912,10 @@ public class MainActivity extends Activity {
                 File f = writeGeneratedFile(outType, edited, msg);
                 rememberGenerated(f, edited);
                 showGeneratedFile(f, outType, histKey, typing,
-                        "✏️ Edit হয়েছে — রাখা অংশ হুবহু আছে, বাকিটা ঠিক করা। Raw file Download করো");
+                        "✏️ Edit হয়েছে — রাখা অংশ হুবহু আছে, বাকিটা ঠিক করা। Raw file Download করুন");
             } catch (final Exception e) {
                 runOnUiThread(new Runnable() { public void run() {
-                    typing.setText("❌ Edit হয়নি: " + e.getMessage());
+                    typing.setText(ui("❌ Edit হয়নি: " + e.getMessage()));
                     setHeaderStatus("Edit হয়নি", false);
                 }});
             }
@@ -5206,7 +6072,7 @@ public class MainActivity extends Activity {
                         queuedTtsText = null;
                         runTts(t, h, typing);
                     } else if (!ttsReady) {
-                        typing.setText("❌ এই ফোনে TTS engine নেই — voice file বানানো গেল না। Script-টা TXT হিসেবে বানিয়ে দিতে বলো।");
+                        typing.setText(ui("❌ এই ফোনে TTS engine নেই — voice file বানানো গেল না। Script-টা TXT হিসেবে বানিয়ে দিতে বলুন।"));
                         setHeaderStatus("TTS নেই", false);
                     }
                 }
@@ -5214,7 +6080,7 @@ public class MainActivity extends Activity {
         } else if (ttsReady) {
             runTts(text, histKey, typing);
         } else {
-            typing.setText("❌ TTS ready নয়, আবার চেষ্টা করো।");
+            typing.setText(ui("❌ TTS ready নয়, আবার চেষ্টা করুন।"));
         }
     }
 
@@ -5230,8 +6096,8 @@ public class MainActivity extends Activity {
             int alt = tts.setLanguage(new Locale("bn", "IN"));
             if (alt == TextToSpeech.LANG_MISSING_DATA
                     || alt == TextToSpeech.LANG_NOT_SUPPORTED) {
-                typing.setText("❌ এই ফোনে " + loc.getDisplayLanguage()
-                        + " voice নেই — Settings > Text-to-speech থেকে voice download করো, তারপর আবার বলো।");
+                typing.setText(ui("❌ এই ফোনে " + loc.getDisplayLanguage()
+                        + " voice নেই — Settings > Text-to-speech থেকে voice download করুন, তারপর আবার বলুন।"));
                 setHeaderStatus("Voice নেই", false);
                 return;
             }
@@ -5243,18 +6109,18 @@ public class MainActivity extends Activity {
             public void onDone(String id) {
                 rememberGenerated(f, text);
                 showGeneratedFile(f, "wav", histKey, typing,
-                        "🔊 Voice তৈরি — raw WAV file, Download করো");
+                        "🔊 Voice তৈরি — raw WAV file, Download করুন");
             }
             public void onError(String id) {
                 runOnUiThread(new Runnable() { public void run() {
-                    typing.setText("❌ Voice file বানানো গেল না।");
+                    typing.setText(ui("❌ Voice file বানানো গেল না।"));
                     setHeaderStatus("TTS হয়নি", false);
                 }});
             }
         });
         int r = tts.synthesizeToFile(text, null, f, "chatm-tts");
         if (r != TextToSpeech.SUCCESS) {
-            typing.setText("❌ Voice file বানানো গেল না।");
+            typing.setText(ui("❌ Voice file বানানো গেল না।"));
             setHeaderStatus("TTS হয়নি", false);
         }
     }
@@ -5358,9 +6224,9 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
             final boolean done = ok;
             runOnUiThread(new Runnable() { public void run() {
-                Toast.makeText(MainActivity.this, done
+                Toast.makeText(MainActivity.this,ui( done
                         ? "✅ Download হয়েছে (Downloads/ChatM/" + f.getName() + ")"
-                        : "❌ Download হয়নি, আবার চেষ্টা করো",
+                        : "❌ Download হয়নি, আবার চেষ্টা করুন"),
                         Toast.LENGTH_LONG).show();
             }});
         }}).start();
@@ -5376,46 +6242,22 @@ public class MainActivity extends Activity {
             if (share) intent.putExtra(Intent.EXTRA_STREAM, uri);
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(Intent.createChooser(intent,
-                    share ? "File share করো" : "File খোলো"));
+                    share ? "File share করুন" : "File খুলুন"));
         } catch (Exception e) {
-            Toast.makeText(this, "❌ এই file খোলার app পাওয়া গেল না — Download করে নাও",
+            Toast.makeText(this,ui( "❌ এই file খোলার app পাওয়া গেল না — Download করে নিন"),
                     Toast.LENGTH_LONG).show();
         }
     }
 
     private void pickChatFile() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.setType("*/*");
-        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
-                "text/*", "application/pdf", "application/json",
-                "application/x-subrip", "image/*", "audio/*"});
+        intent.setType("*/*"); // all file types, no menu
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         startActivityForResult(intent, REQ_CHAT_FILE);
     }
 
-    private void showAttachMenu() {
-        final String[] items = {"🖼️  ছবি attach", "📎  File attach (PDF/SRT/TXT…)",
-                "📕  PDF বানাও", "🎬  SRT বানাও", "🔊  Voice/TTS বানাও",
-                "🎨  ছবি বানাও"};
-        new AlertDialog.Builder(this).setTitle("＋ Attach / Generate")
-                .setItems(items, new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) {
-                        if (w == 0) pickImage(REQ_CHAT_IMAGE);
-                        else if (w == 1) pickChatFile();
-                        else {
-                            String[] pre = {"", "", "PDF বানাও: ", "SRT বানাও: ",
-                                    "TTS বানাও: ", "ছবি বানাও "};
-                            if (chatInput != null) {
-                                chatInput.setText(pre[w]);
-                                chatInput.setSelection(pre[w].length());
-                                chatInput.requestFocus();
-                            }
-                        }
-                    }
-                }).show();
-    }
 
     /** Crude text extraction from simple PDFs (Flate streams + Tj/TJ). */
     private String extractPdfText(byte[] bytes) {
@@ -5486,7 +6328,7 @@ public class MainActivity extends Activity {
                     continue;
                 }
                 java.util.regex.Matcher cm = java.util.regex.Pattern
-                        .compile("(?:ছবি বানাও|chobi banao|image)[:：]\\s*([^\\n।.!?]+)")
+                        .compile("(?:ছবি বানিন|chobi banao|image)[:：]\\s*([^\\n।.!?]+)")
                         .matcher(low);
                 if (cm.find()) {
                     String s = cleanImagePrompt(cm.group(1));
@@ -5508,21 +6350,21 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    /** "ছবি বানাও ..." -> server FLUX image, chat-এই দেখায়। */
+    /** "ছবি বানিন ..." -> server FLUX image, chat-এই দেখায়। */
     private boolean tryGenerateImage(final String msg) {
         if (msg == null) return false;
         String m = msg.toLowerCase(Locale.US).trim();
         if (m.isEmpty() || m.length() > 500) return false;
         if (containsAny(m,"কিভাবে","কীভাবে","how to","how do","কেন ","why ","कैसे","क्यों")) return false;
         // Posting an existing image is not generation.
-        if (containsAny(m,"post koro","post karo","publish","পোস্ট করো","পোস্ট করে","upload koro","আপলোড করো")
+        if (containsAny(m,"post koro","post karo","publish","পোস্ট করুন","পোস্ট করে","upload koro","আপলোড করুন")
                 && !containsAny(m,"বানাও","বানিয়ে","তৈরি","generate","create","আঁকো")) return false;
         boolean imageWord = containsAny(m, "ছবি","ইমেজ","chobi","chhobi","image","photo","picture","ফটো","পিকচার","drawing","painting","পেইন্টিং","আঁকা","ওয়ালপেপার","wallpaper","পোস্টার","poster","লোগো","logo","থাম্বনেইল","thumbnail","tasveer","तस्वीर","ফটোগ্রাফ","illustration","artwork","স্কেচ","sketch");
-        boolean makeWord = containsAny(m, "বানাও","বানিয়ে","বানান","বানাতে","তৈরি","তৈরী","আঁকো","আঁকতে","এঁকে","জেনারেট","generate","create","make","draw","paint","দাও","চাই","দেখাও","লাগবে","দরকার","করে দাও","banao","banaw","baniye","banate","dao","chai","dekhao","lagbe","बनाओ","बनाकर","दिखाओ","चाहिए","तैयार");
-        boolean drawOnly = containsAny(m,"আঁকো","আঁকতে","এঁকে দাও","draw ","draw a","draw an","paint ");
+        boolean makeWord = containsAny(m, "বানাও","বানিয়ে","বানান","বানাতে","তৈরি","তৈরী","আঁকো","আঁকতে","এঁকে","জেনারেট","generate","create","make","draw","paint","দাও","চাই","দেখাও","লাগবে","দরকার","করে দিন","banao","banaw","baniye","banate","dao","chai","dekhao","lagbe","बनाओ","बनाकर","दिखाओ","चाहिए","तैयार");
+        boolean drawOnly = containsAny(m,"আঁকো","আঁকতে","এঁকে দিন","draw ","draw a","draw an","paint ");
         boolean bareImage = imageWord && m.split("\\s+").length <= 6
                 && !containsAny(m,"দেখেছ","দেখছ","কি ","কী ","?","ভালো","খারাপ");
-        // Follow-up like "ekhon banao" / "এখন বানাও" after an image
+        // Follow-up like "ekhon banao" / "এখন বানিন" after an image
         // discussion: generate the discussed subject, never ask to repeat.
         String followSubject = null;
         if (!imageWord && makeWord && m.split("\\s+").length <= 5
@@ -5579,7 +6421,7 @@ public class MainActivity extends Activity {
                 } catch (final Exception e) {
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            typing.setText("❌ ছবি বানানো গেল না: " + e.getMessage());
+                            typing.setText(ui("❌ ছবি বানানো গেল না: " + e.getMessage()));
                             setHeaderStatus("ছবি হয়নি", false);
                         }
                     });
@@ -5592,9 +6434,9 @@ public class MainActivity extends Activity {
     private String cleanImagePrompt(String msg) {
         String q = " " + msg.replace(':', ' ').replace('：', ' ') + " ";
         String[] strip = {"ছবি","image","photo","picture","ফটো","পিকচার","বানাও",
-            "বানিয়ে দাও","বানিয়ে","তৈরি করো","তৈরি","আঁকো","এঁকে দাও","draw",
+            "বানিয়ে দিন","বানিয়ে","তৈরি করুন","তৈরি","আঁকো","এঁকে দিন","draw",
             "generate","create","make","chobi","chhobi","banao","banaw","জেনারেট","দেখাও","লাগবে","একটা","একটি","আমাকে","আমার জন্য","please",
-            "করে দাও","করো","দাও","চাই","of","a","an","the","ইমেজ","pdf","পিডিএফ","এর","র","টা","টি","খানা","খানি","একখানা","সুন্দর করে","ভালো করে"};
+            "করে দিন","করো","দাও","চাই","of","a","an","the","ইমেজ","pdf","পিডিএফ","এর","র","টা","টি","খানা","খানি","একখানা","সুন্দর করে","ভালো করে"};
         for (String w : strip) {
             q = q.replaceAll("(?i)(^|\\s)" + java.util.regex.Pattern.quote(w)
                     + "(?=\\s|$|[।,.!?])", " ");
@@ -5677,9 +6519,9 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
             final boolean done = ok;
             runOnUiThread(new Runnable() { public void run() {
-                Toast.makeText(MainActivity.this, done
+                Toast.makeText(MainActivity.this,ui( done
                         ? "✅ Gallery-তে save হয়েছে (Pictures/ChatM)"
-                        : "❌ Save হয়নি, আবার চেষ্টা করো", Toast.LENGTH_LONG).show();
+                        : "❌ Save হয়নি, আবার চেষ্টা করুন"), Toast.LENGTH_LONG).show();
             }});
         }}).start();
     }
@@ -5697,9 +6539,9 @@ public class MainActivity extends Activity {
             intent.setType("image/jpeg");
             intent.putExtra(Intent.EXTRA_STREAM, uri);
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(Intent.createChooser(intent, "ছবি share করো"));
+            startActivity(Intent.createChooser(intent, "ছবি share করুন"));
         } catch (Exception e) {
-            Toast.makeText(this, "❌ Share হয়নি", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this,ui( "❌ Share হয়নি"), Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -5881,25 +6723,29 @@ public class MainActivity extends Activity {
         // How/why questions are chat, not commands.
         if (containsAny(m, "কিভাবে","কীভাবে","kivabe","how to","how do","কেন ",
                 "why ","कैसे","क्यों","ki hobe","কি হবে")) return false;
+        // Telling/instructing the assistant is chat, not browse.
+        if (isAssistantInstruction(msg)) return false;
+        if (containsAny(m,"latest","আজকের খবর","সর্বশেষ","live news","এখনকার") && !containsAny(m,"open","খোলো","browser","ব্রাউজার","browse","ব্রাউজ","youtube","ইউটিউব")) { forceGrounding=true; return false; }
         boolean login = containsAny(m, "login","log in","sign in","সাইন ইন",
                 "লগইন","লগ ইন","लॉगिन","लॉग इन","signin");
         String[] manage = {"post","publish","analytics","upload","subscribe",
             "schedule","comment","পোস্ট","আপলোড","অ্যানালিটিক্স"};
         if (!login) for (String w : manage) if (m.contains(w)) return false;
         boolean play = containsAny(m, "play","chalao","chalu koro","chalu karo",
-                "চালাও","চালু করো","চালু করে","চালিয়ে","শোনাও","শুনতে চাই","শুনব",
+                "চালাও","চালু করুন","চালু করে","চালিয়ে","শোনাও","শুনতে চাই","শুনব",
                 "lagao","লাগাও","bajao","बजाओ","चलाओ","चालू करो","चालू कर",
                 "सुनाओ","listen","watch koro","দেখতে চাই","dekhte chai");
         boolean search = containsAny(m, "search","খোঁজ","খুঁজ","সার্চ","find",
                 "khojo","खोजो","सर्च","ढूंढो","search dao","search koro");
         boolean open = containsAny(m, "open","kholo","khule dao","খোলো","খুলো",
-                "খুলে দাও","খুলে","jao","যাও","ঢোকো","dhoko","browser","ব্রাউজার",
-                "website","ওয়েবসাইট","खोलो","जाओ","ब्राउज़र","visit","নিয়ে যাও",
+                "খুলে দিন","খুলে","jao","যাও","ঢোকো","dhoko","browser","ব্রাউজার",
+                "website","ওয়েবসাইট","खोलो","जाओ","ब्राउज़र","visit","নিয়ে যান","browse","browsing","ব্রাউজ","ब्राउज़",
                 "le jao","chalao browser");
         boolean song = containsAny(m, "গান","song","music","gana","गाना","गाने");
         boolean video = containsAny(m, "ভিডিও","video","वीडियो");
-        boolean pause = containsAny(m, "pause","থামাও","বন্ধ করো","bondho koro",
-                "band karo","रोको","बंद करो","stop koro");
+        boolean pause = containsAny(m, "pause","থামাও","থামো","thamo","বন্ধ করুন",
+                "বন্ধ করো","bondho koro","cancel","বাদ দাও","bad dao","লাগবে না",
+                "lagbe na","band karo","रोको","बंद करो","stop koro","stop");
         String[] site = findBrowserSite(m);
         String q = cleanBrowseQuery(msg);
         String url = extractUrl(msg);
@@ -5907,7 +6753,8 @@ public class MainActivity extends Activity {
 
         // Pause / close: instant, only when it clearly means the browser/media.
         if (pause && (song || video || site != null
-                || containsAny(m,"browser","ব্রাউজার","music"))) {
+                || containsAny(m,"browser","ব্রাউজার","browse","ব্রাউজ","search",
+                        "সার্চ","music"))) {
             if (containsAny(m,"browser","ব্রাউজার") && !song && !video) {
                 browser().closePanel(false);
                 browserReply("🌐 Browser বন্ধ করেছি।");
@@ -5930,13 +6777,13 @@ public class MainActivity extends Activity {
                         if ("logged_in".equals(state))
                             r = "✅ " + siteName + "-এ আগেই login করা আছে — সরাসরি ঢুকে গেছি।";
                         else if ("captcha".equals(state))
-                            r = "⚠️ " + siteName + " CAPTCHA/verify চাইছে — এটা আমি পারব না, browser-এ তুমি নিজে করো।";
+                            r = "⚠️ " + siteName + " CAPTCHA/verify চাইছে — এটা আমি পারব না, browser-এ আপনি নিজে করুন।";
                         else if ("qr".equals(state))
-                            r = "⚠️ " + siteName + " QR scan চাইছে — ফোন দিয়ে scan করো, এটা আমি পারব না।";
+                            r = "⚠️ " + siteName + " QR scan চাইছে — ফোন দিয়ে scan করুন, এটা আমি পারব না।";
                         else if ("password".equals(state))
-                            r = "🔐 " + siteName + " login page খুলেছি। Password/OTP আমি দিতে পারব না — browser-এ তুমি নিজে লিখে login করো।";
+                            r = "🔐 " + siteName + " login page খুলেছি। Password/OTP আমি দিতে পারব না — browser-এ আপনি নিজে লিখে login করুন।";
                         else
-                            r = "🌐 " + siteName + " খুলেছি। Login-এর password/OTP লাগলে browser-এ তুমি নিজে দাও — ওটা আমি পারব না।";
+                            r = "🌐 " + siteName + " খুলেছি। Login-এর password/OTP লাগলে browser-এ আপনি নিজে দিন — ওটা আমি পারব না।";
                         if (histKey.equals(historyKey())) addBubble(r, false);
                         setHeaderStatus("🌐 " + siteName, false);
                         appendModelHistory(histKey, r);
@@ -5971,7 +6818,7 @@ public class MainActivity extends Activity {
                 } else {
                     browser().openInstant(site[2], false, "🌐 " + name + " খুলছে…");
                     browserReply("🌐 " + name + " খুলেছি"
-                            + (q.isEmpty() ? "।" : " — এখানে সরাসরি search link নেই, ভেতরে \"" + q + "\" লিখে search করো।"));
+                            + (q.isEmpty() ? "।" : " — এখানে সরাসরি search link নেই, ভেতরে \"" + q + "\" লিখে search করুন।"));
                 }
                 if (!q.isEmpty()) prefs.edit().putString("last_browse_query", q).apply();
                 return true;
@@ -5996,13 +6843,16 @@ public class MainActivity extends Activity {
             String loginUrl = url.startsWith("http") ? url : "https://" + url;
             browser().openInstant(loginUrl, false, "🔐 Login খুলছে…");
             browserReply("🔐 Login page খুলছি: " + loginUrl
-                    + " — password/OTP লাগলে তুমি নিজে দাও।");
+                    + " — password/OTP লাগলে আপনি নিজে দিন।");
             return true;
         }
         if (url != null && (open || search || play || m.split("\\s+").length <= 2)) {
             browser().openInstant(url, play, "🌐 Browser খুলছে…");
             browserReply("🌐 Browser খুলছি: " + url);
             return true;
+        }
+        if (search && !q.isEmpty() && !containsAny(m,"browser","ব্রাউজার","browse","ব্রাউজ","website","ওয়েবসাইট","open","খোলো")) {
+            forceGrounding=true; return false;
         }
         if (search && !q.isEmpty()) {
             try {
@@ -6083,9 +6933,9 @@ public class MainActivity extends Activity {
     /** Strip trigger/site/filler words (BN/Roman/EN/Hindi), keep the query. */
     private String cleanBrowseQuery(String msg) {
         String q = " " + msg + " ";
-        String[] phrases = {"খুলে দাও","চালু করো","চালু করে দাও","শুনতে চাই",
+        String[] phrases = {"খুলে দিন","চালু করুন","চালু করে দিন","শুনতে চাই",
             "দেখতে চাই","search dao","search koro","search karo","chalu koro",
-            "chalu karo","khule dao","le jao","নিয়ে যাও","चालू करो","log in",
+            "chalu karo","khule dao","le jao","নিয়ে যান","चालू करो","log in",
             "sign in","whats app","git hub","chat gpt","play store"};
         for (String p : phrases)
             q = q.replaceAll("(?i)" + java.util.regex.Pattern.quote(p), " ");
@@ -6101,7 +6951,7 @@ public class MainActivity extends Activity {
             "search","সার্চ","খোঁজো","খুঁজো","খোঁজ","খুঁজে","find","khojo","खोजो",
             "सर्च","ढूंढो","play","চালাও","চালিয়ে","চালা","chalao","শোনাও","শুনবো",
             "শুনব","শুনি","listen","watch","দেখাও","দেখো","open","খোলো","খুলো",
-            "খুলে","kholo","browser","ব্রাউজার","ब्राउज़र","website","ওয়েবসাইট",
+            "খুলে","kholo","browser","ব্রাউজার","ब्राउज़र","browse","browsing","ব্রাউজ","ब्राउज़","website","ওয়েবসাইট",
             "ঢোকো","dhoko","গিয়ে","যাও","jao","जाओ","खोलो","चलाओ","बजाओ","सुनाओ",
             "login","লগইন","लॉगिन","signin","গান","song","music","gana","गाना",
             "गाने","ভিডিও","video","वीडियो","একটা","একটি","ekta","ek","एक","আমাকে",
@@ -6133,7 +6983,8 @@ public class MainActivity extends Activity {
         return out.toString().trim();
     }
 
-    private void callGemini(final int depth) {
+    private void callGemini(final int depth) { callGemini(depth,-1); }
+    private void callGemini(final int depth, final int histLen) {
         String chosenModel = prefs.getString("gemini_model", "auto");
         // Fast path: short simple chat in Auto -> fastest model first
         // (server still falls back to the full chain if it fails).
@@ -6142,14 +6993,19 @@ public class MainActivity extends Activity {
             String[] heavy = {"post","publish","browser","website","http","analytics",
                 "schedule","comment","message","search","youtube","song","play","video",
                 "খোঁজ","পোস্ট","ওয়েবসাইট","ব্রাউজ","ইউটিউব","গান","চালাও","শুন","ভিডিও"};
-            boolean simple = m.length() > 0 && m.length() <= 140;
+            boolean simple = m.length() > 0 && m.length() <= 300;
             for (String h : heavy) if (m.contains(h)) simple = false;
-            if (simple) chosenModel = "gemini-3.5-flash-lite";
+            if (simple) chosenModel = "auto"; // detailed reply, server routes fast
         }
+        if (liveCall && depth == 0) chosenModel = "gemini-3.5-flash-lite"; // fastest for call
+        // Bare-"ok" retry: stronger model, more thinking, explicit order.
+        final boolean ackRetry = depth == 0 && ackRetryCount > 0;
+        if (ackRetry) chosenModel = ackRetryCount == 1
+                ? "gemini-helium" : "gemini-4-hydrogen";
         final String model = chosenModel;
-        String savedThinking = prefs.getString("thinking", "low");
-        final String thinking = "default".equals(savedThinking) ? "low" : savedThinking;
-        final boolean grounding = prefs.getBoolean("grounding", false);
+        // Fast reply: minimal thinking always, no thinking delay.
+        final String thinking = ackRetry ? "low" : "minimal";
+        final boolean grounding = prefs.getBoolean("grounding", false) || forceGrounding; forceGrounding=false;
         final boolean jsonMode = pendingJsonMode;
         pendingJsonMode = false;
         aiBusy = true;
@@ -6164,7 +7020,7 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             public void run() {
                 try {
-                    boolean mcpOn = mcpConnected();
+                    boolean mcpOn = mcpConnected(); // full control in chat/call/voice
                     if (mcpOn && (mcpToolsCache == null || mcpToolsCache.length() == 0)) {
                         try { refreshMcpData(); } catch (Exception ignored) {}
                     }
@@ -6176,10 +7032,33 @@ public class MainActivity extends Activity {
                     GeminiClient client = new GeminiClient(model,
                             prefs.getString("last_working_model", ""));
                     client.jsonMode = jsonMode;
-                    final JSONArray contentsSnapshot = sanitizedSnapshot(historyFor(histKey));
+                    JSONArray histAll = historyFor(histKey);
+                    if(histLen>0 && histLen<histAll.length()){
+                        JSONArray cut=new JSONArray();
+                        for(int i=0;i<histLen;i++) cut.put(histAll.opt(i));
+                        histAll=cut;
+                    }
+                    final JSONArray contentsSnapshot = sanitizedSnapshot(histAll);
                     client.streamChat(contentsSnapshot,
                             Tools.systemPrompt(platform, appDisplayName(),
-                                    mcpOn, channelsSummary()),
+                                    mcpOn, channelsSummary())
+                            + "\nLANGUAGE: Reply in " + (isEn()?"English":"Bengali")
+                            + "\nADDRESS: Always address the user respectfully as আপনি and use করুন/বলুন/দিন form. Never use তুমি/তোমার/করো/বলো."
+                            + " unless user clearly uses another language."
+                            + (liveCall ? "\nLIVE CALL: Reply in 1-2 short spoken sentences, warm and natural, no lists/markdown/emoji. Answer fast." : "")
+                            + "\nINTENT: Understand meaning+context, not keywords. "
+                            + "Normal question=chat; browse only if user explicitly asks to open/visit/browse; "
+                            + "search/latest info=search grounding; short follow-ups refer to previous context; "
+                            + "never repeat a tool for okay/thanks. Use full context and memory; learn from corrections. "
+                            + "Distinguish: (a) user instructing/telling you (remember, preference, correction, "
+                            + "say it this way) = understand, apply it and confirm what you understood in detail, "
+                            + "do NOT browse; (b) explicit browse/open/search/play/click command = do it with tools; "
+                            + "(c) question/chat = answer it. Pronouns (eta/ota/ওটা/এটা) refer to the previous "
+                            + "topic/site/query in context. If truly ambiguous, ask one short clarifying question "
+                            + "instead of guessing browse. "
+                            + "Never answer only ok; give a proper detailed reply."
+                            + (ackRetry ? "\nRETRY: your previous reply was only a bare acknowledgement, which is "
+                            + "forbidden. Now answer the user's last message fully and in detail." : ""),
                             tools, thinking, new GeminiClient.Callback() {
                                 public void onTextDelta(String delta, final String full) {
                                     runOnUiThread(new Runnable() {
@@ -6187,8 +7066,10 @@ public class MainActivity extends Activity {
                                             if (gen != chatGeneration) return;
                                             String shown = depth > 0
                                                     ? dedupeCardRepeat(full) : full;
+                                            if (depth == 0 && isBareAck(shown)) return; // never flash "ok"
                                             if (typingRef != null) typingRef.rawText = shown;
-                                            typing.setText(shown);
+                                            typing.setText(ui(shown));
+                                            if(liveCall) speakLiveStream(shown,false);
                                             setHeaderStatus(GeminiClient.displayName(headerModelId)
                                                     + " লিখছে…", true);
                                             scrollChatToBottom();
@@ -6227,6 +7108,7 @@ public class MainActivity extends Activity {
                                     runOnUiThread(new Runnable() {
                                         public void run() {
                                             if (gen != chatGeneration) return;
+                                            if(liveCall) speakLiveStream(full==null?"":full,true);
                                             handleModelReply(typing, full, calls, depth,
                                                     modelUsed, histKey, gen, rawParts);
                                         }
@@ -6240,7 +7122,7 @@ public class MainActivity extends Activity {
                                                 typingRef.inProgress = false;
                                                 typingRef.rawText = "❌ " + message;
                                             }
-                                            typing.setText("❌ " + message);
+                                            typing.setText(ui("❌ " + message));
                                             headerModelId = "";
                                             refreshModelPill();
                                             setHeaderStatus("সমস্যা হয়েছে", false);
@@ -6257,7 +7139,7 @@ public class MainActivity extends Activity {
                                 typingRef.inProgress = false;
                                 typingRef.rawText = "❌ " + e.getMessage();
                             }
-                            typing.setText("❌ " + e.getMessage());
+                            typing.setText(ui("❌ " + e.getMessage()));
                             headerModelId = "";
                             refreshModelPill();
                             setHeaderStatus("সমস্যা হয়েছে", false);
@@ -6362,7 +7244,7 @@ public class MainActivity extends Activity {
         }
         String cleaned = sb.toString().replaceAll("\n{3,}", "\n\n").trim();
         if (cleaned.isEmpty()) {
-            return "উপরে কার্ডে দেখাচ্ছি। আর কিছু জানতে চাইলে বলো!";
+            return "উপরে কার্ডে দেখাচ্ছি। আর কিছু জানতে চাইলে বলুন!";
         }
         return cleaned;
     }
@@ -6371,6 +7253,26 @@ public class MainActivity extends Activity {
                                   List<JSONObject> calls, final int depth,
                                   String modelUsed, final String histKey, final int gen,
                                   JSONArray rawParts) {
+        // Bare "ok" is never shown/stored: auto-retry on a stronger model.
+        if (depth == 0 && (calls == null || calls.isEmpty()) && isBareAck(full)
+                && !userOnlyAck() && ackRetryCount < 2) {
+            ackRetryCount++;
+            BubbleRef r = refFor(typing);
+            if (r != null) bubbleRefs.remove(r);
+            if (chatList != null && typing.getParent() == chatList)
+                chatList.removeView(typing);
+            setHeaderStatus("ভাবছে…", true);
+            callGemini(0, historyFor(histKey).length());
+            return;
+        }
+        if (depth == 0 && (calls == null || calls.isEmpty()) && isBareAck(full)
+                && !userOnlyAck()) {
+            full = isEn()
+                ? "I understood your message. Please tell me a little more about what you want, and I will do it properly."
+                : "আপনার কথাটা বুঝেছি। ঠিক কী চান আরেকটু বলুন, আমি ঠিকভাবে করে দিচ্ছি।";
+            rawParts = null;
+        }
+        ackRetryCount = 0;
         final BubbleRef typingRef = refFor(typing);
         // Cards already show tool data; strip any repeated list from text.
         final String displayFull = (depth > 0 && full != null)
@@ -6384,8 +7286,8 @@ public class MainActivity extends Activity {
         try {
             JSONObject modelTurn = new JSONObject();
             modelTurn.put("role", "model");
-            if (displayFull != null && !displayFull.isEmpty()) typing.setText(displayFull);
-            else typing.setText("🔧 Action তৈরি…");
+            if (displayFull != null && !displayFull.isEmpty()) typing.setText(ui(displayFull));
+            else typing.setText(ui("🔧 Action তৈরি…"));
             JSONArray parts;
             if (rawParts != null && rawParts.length() > 0) {
                 // Verbatim model parts incl. thoughtSignature — never rebuilt,
@@ -6652,7 +7554,7 @@ public class MainActivity extends Activity {
         row.setPadding(0, dp(12), 0, 0);
         final Button decline = lightButton("বাতিল", 0xFFFCA5A5);
         final Button approve = new Button(this);
-        approve.setText("✅  Approve");
+        approve.setText(ui("✅  Approve"));
         approve.setTextColor(Color.WHITE);
         approve.setTextSize(17);
         approve.setTypeface(Typeface.DEFAULT_BOLD);
@@ -6743,9 +7645,9 @@ public class MainActivity extends Activity {
                                 return; // do not continue the agent loop
                             }
                             if ("needs_user".equals(st)) {
-                                addBubble("🌐 তুমি নিজে browser-এ এই ধাপটা করো "
-                                        + "(login / CAPTCHA / password), তারপর বলো।", false);
-                                setHeaderStatus("তোমার অপেক্ষায়", false);
+                                addBubble("🌐 আপনি নিজে browser-এ এই ধাপটা করুন "
+                                        + "(login / CAPTCHA / password), তারপর বলুন।", false);
+                                setHeaderStatus("আপনার অপেক্ষায়", false);
                             } else if ("error".equals(st)) {
                                 addBubble("❌ Browser: " + result.optString("error", ""), false);
                                 setHeaderStatus("সমস্যা হয়েছে", false);
@@ -6775,7 +7677,7 @@ public class MainActivity extends Activity {
                 result.put("error", "MCP not connected. Ask user to connect Rizamo MCP (free) in Settings.");
                 addFunctionResponse(responses, geminiName, result);
             } catch (Exception ignored) {}
-            addBubble("⚠️ MCP connect করা নেই — Settings থেকে MCP connect করো।", false);
+            addBubble("⚠️ MCP connect করা নেই — Settings থেকে MCP connect করুন।", false);
             setHeaderStatus("Disconnect হয়েছে", false);
             finishResolve(responses, remaining, depth, histKey, gen);
             return;
@@ -7268,8 +8170,8 @@ public class MainActivity extends Activity {
             }
         }
         if (chatInput != null) {
-            chatInput.setHint(listening ? "🎤 শুনছি… বলতেই থাকো (বন্ধ করতে ⏹️ চাপ দাও)"
-                    : "লিখো বা voice দাও…");
+            chatInput.setHint(listening ? "🎤 শুনছি… বলতেই থাকুন (বন্ধ করতে ⏹️ চাপ দিন)"
+                    : "লিখুন বা voice দিন…");
         }
     }
 
@@ -7309,22 +8211,24 @@ public class MainActivity extends Activity {
     }
 
     private void startVoice() {
+        if (liveCall) return; // call = Gemini Live, not dictation
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
-            Toast.makeText(this, "🎤 Voice-এর জন্য microphone permission দাও",
+            Toast.makeText(this,ui( "🎤 Voice-এর জন্য microphone permission দিন"),
                     Toast.LENGTH_SHORT).show();
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO);
             return;
         }
-        voiceLocaleIndex = Math.min(prefs.getInt("voice_locale_index", 0),
+        voiceLocaleIndex = isEn() ? VOICE_LOCALES.length-1
+                : Math.min(prefs.getInt("voice_locale_index", 0),
                 VOICE_LOCALES.length - 1);
         voiceClientErrorStreak = 0;
         voiceNetworkErrorStreak = 0;
         voiceRestartToken++;
-        voiceCommittedText = chatInput == null ? ""
-                : chatInput.getText().toString().trim();
+        voiceCommittedText = liveCall ? "" : (chatInput == null ? ""
+                : chatInput.getText().toString().trim());
         setMicState(true);
-        Toast.makeText(this, "🎤 Voice চালু — বলতেই থাকো, বন্ধ করতে আবার mic চাপ দাও",
+        if(!liveCall) Toast.makeText(this,ui( "🎤 Voice চালু — বলতেই থাকুন, বন্ধ করতে আবার mic চাপ দিন"),
                 Toast.LENGTH_SHORT).show();
         startVoiceAttempt();
     }
@@ -7367,6 +8271,21 @@ public class MainActivity extends Activity {
         }
     }
 
+    // Spoken-language script + punctuation: bn -> । / ?, en -> . / ?
+    private String punctuate(String t){
+        if(t==null) return "";
+        t=t.trim(); if(t.isEmpty()) return t;
+        char last=t.charAt(t.length()-1);
+        if(last=='।'||last=='.'||last=='!'||last=='?') return t;
+        String m=t.toLowerCase(Locale.US);
+        boolean q=containsAny(m,"কি ","কী ","কেন","কখন","কোথায়","কিভাবে","কীভাবে",
+            "কত","কে ","কার","কোন","হবে কি","আছে কি","what","why","how","when",
+            "where","who","which","can you","do you","is it");
+        boolean bn=false;
+        for(int i=0;i<t.length();i++) if(t.charAt(i)>=0x0980&&t.charAt(i)<=0x09FF) bn=true;
+        if(!bn && t.length()>0) t=Character.toUpperCase(t.charAt(0))+t.substring(1);
+        return t+(q?"?":(bn?"।":"."));
+    }
     private void startVoiceAttempt() {
         if (!voiceListening) return;
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
@@ -7401,6 +8320,7 @@ public class MainActivity extends Activity {
             public void onError(int error) {
                 if (attemptDone[0]) return;
                 attemptDone[0] = true;
+                if(liveCall) clearCallLiveBubble();
                 if (gen == voiceGeneration && voiceListening) handleVoiceError(error);
             }
             public void onResults(Bundle results) {
@@ -7415,7 +8335,12 @@ public class MainActivity extends Activity {
                                 SpeechRecognizer.RESULTS_RECOGNITION);
                 if (matches != null && !matches.isEmpty()
                         && matches.get(0) != null && !matches.get(0).trim().isEmpty()) {
-                    appendVoiceText(matches.get(0), true);
+                    if(liveCall){ final String said=punctuate(matches.get(0).trim());
+                        clearCallLiveBubble(); stopVoice();
+                        if(!said.isEmpty()) sendMessage(said);
+                        else resumeCallListening();
+                        return; }
+                    appendVoiceText(punctuate(matches.get(0).trim()), true);
                 }
                 // Keep listening until the user taps the mic off.
                 restartVoiceDelayed(400);
@@ -7427,7 +8352,8 @@ public class MainActivity extends Activity {
                         : partial.getStringArrayList(
                                 SpeechRecognizer.RESULTS_RECOGNITION);
                 if (matches != null && !matches.isEmpty()) {
-                    appendVoiceText(matches.get(0), false);
+                    if(liveCall) showCallLiveText(matches.get(0));
+                    else appendVoiceText(matches.get(0), false);
                 }
             }
             public void onEvent(int type, Bundle params) {}
@@ -7446,10 +8372,11 @@ public class MainActivity extends Activity {
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, locale);
         }
         intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
-        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L);
-        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L);
-        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1000L);
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+        long silence = liveCall ? 700L : 1400L; // call: send fast after speech ends
+        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silence);
+        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, silence);
+        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, liveCall?500L:1000L);
         intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
         try {
             recognizer.startListening(intent);
@@ -7506,9 +8433,9 @@ public class MainActivity extends Activity {
                 if (++voiceNetworkErrorStreak >= 4) {
                     voiceNetworkErrorStreak = 0;
                     setMicState(false);
-                    Toast.makeText(this,
+                    Toast.makeText(this,ui(
                             "ইন্টারনেটে সমস্যা — voice-এর জন্য net লাগবে। "
-                            + "Net ঠিক করে আবার mic চাপ দাও।",
+                            + "Net ঠিক করে আবার mic চাপ দিন।"),
                             Toast.LENGTH_LONG).show();
                 } else {
                     restartVoiceDelayed(2000);
@@ -7523,16 +8450,16 @@ public class MainActivity extends Activity {
         String msg;
         switch (error) {
             case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
-                msg = "Microphone permission নেই — Settings > Apps > ChatM Social > Permissions থেকে Microphone চালু করো"; break;
+                msg = "Microphone permission নেই — Settings > Apps > ChatM Social > Permissions থেকে Microphone চালু করুন"; break;
             case SpeechRecognizer.ERROR_AUDIO:
-                msg = "Microphone-এ সমস্যা হচ্ছে, অন্য app mic ব্যবহার করছে কিনা দেখো"; break;
+                msg = "Microphone-এ সমস্যা হচ্ছে, অন্য app mic ব্যবহার করছে কিনা দেখুন"; break;
             case SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED:
             case SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE:
-                msg = "এই ফোনে বাংলা voice নেই — Google app-এর voice typing settings থেকে বাংলা (বাংলাদেশ) download করো"; break;
+                msg = "এই ফোনে বাংলা voice নেই — Google app-এর voice typing settings থেকে বাংলা (বাংলাদেশ) download করুন"; break;
             default:
-                msg = "Voice কাজ করল না, আবার try করো। বারবার হলে Google app update করে voice typing চালু করো"; break;
+                msg = "Voice কাজ করল না, আবার try করুন। বারবার হলে Google app update করে voice typing চালু করুন"; break;
         }
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        Toast.makeText(this,ui( msg), Toast.LENGTH_LONG).show();
     }
 
     /** Fallback: system voice dialog when no RecognitionService is bound. */
@@ -7547,9 +8474,9 @@ public class MainActivity extends Activity {
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             startActivityForResult(intent, REQ_VOICE_INTENT);
         } catch (Exception e) {
-            Toast.makeText(this,
+            Toast.makeText(this,ui(
                     "এই ফোনে voice service নেই। Google app install/update করে "
-                    + "Settings-এ voice typing চালু করো, তাহলে voice কাজ করবে।",
+                    + "Settings-এ voice typing চালু করুন, তাহলে voice কাজ করবে।"),
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -7635,31 +8562,50 @@ public class MainActivity extends Activity {
                     ByteArrayOutputStream out = new ByteArrayOutputStream();
                     bmp.compress(Bitmap.CompressFormat.JPEG, 85, out);
                     pendingImage = out.toByteArray();
-                    pendingImageMime = "image/jpeg";
-                    attachLabel.setText("🖼️ " + name + " attach হয়েছে — এখন message পাঠাও");
+                    pendingImageMime = "image/jpeg"; pendingFileBytes = null;
+                    attachLabel.setText(ui("🖼️ " + name + " attach হয়েছে — এখন message পাঠান"));
                 } else {
-                    if (size > 2_000_000) throw new Exception("File অনেক বড় (2MB-এর বেশি)");
+                    // All file types attachable. Text/PDF: content read.
+                    // Audio/video/PDF: bytes sent to AI. Other binary:
+                    // attached with name/type/size so AI knows the file.
+                    if (size > 8_000_000) throw new Exception(ui("File অনেক বড় (8MB-এর বেশি)"));
                     InputStream in = getContentResolver().openInputStream(uri);
                     ByteArrayOutputStream out = new ByteArrayOutputStream();
                     byte[] buf = new byte[8192]; int n;
                     while ((n = in.read(buf)) > 0) {
                         out.write(buf, 0, n);
-                        if (out.size() > 2_000_000) break;
+                        if (out.size() > 8_000_000) break;
                     }
                     in.close();
                     byte[] bytes = out.toByteArray();
-                    String text = "pdf".equals(extOf(name))
-                            ? extractPdfText(bytes)
-                            : new String(bytes, "UTF-8");
-                    if (text == null || text.trim().isEmpty())
-                        throw new Exception("এই file থেকে লেখা পড়া গেল না (scanned PDF হলে হবে না)");
+                    if (bytes.length > 8_000_000)
+                        throw new Exception(ui("File অনেক বড় (8MB-এর বেশি)"));
+                    String ext = extOf(name);
+                    boolean textLike = mime.startsWith("text/")
+                            || "application/json".equals(mime)
+                            || ext.matches("txt|md|csv|json|srt|vtt|log|xml|html|htm|java|kt|js|ts|py|c|cpp|h|css|yml|yaml|ini");
+                    String text;
+                    if ("pdf".equals(ext)) {
+                        text = extractPdfText(bytes);
+                        if (text == null || text.trim().isEmpty())
+                            text = "[PDF file: " + name + "]";
+                        pendingFileBytes = bytes;
+                    } else if (textLike) {
+                        text = new String(bytes, "UTF-8");
+                        pendingFileBytes = null;
+                    } else {
+                        text = "[Attached file: " + name + " · " + mime + " · "
+                                + bytes.length + " bytes]";
+                        pendingFileBytes = (mime.startsWith("audio/")
+                                || mime.startsWith("video/")) ? bytes : null;
+                    }
                     pendingFileName = name;
                     pendingFileText = text;
                     pendingFileMime = mime;
-                    attachLabel.setText("📎 " + name + " attach হয়েছে — edit/জিজ্ঞেস করো, যেমন: প্রথম অংশটা রেখে বাকিটা ঠিক করো");
+                    attachLabel.setText(ui("📎 " + name + " attach হয়েছে — এখন message পাঠান"));
                 }
             } catch (Exception e) {
-                Toast.makeText(this, "❌ " + e.getMessage(), Toast.LENGTH_LONG).show();
+                Toast.makeText(this,ui( "❌ " + e.getMessage()), Toast.LENGTH_LONG).show();
             }
         } else if (requestCode == REQ_CHAT_IMAGE) {
             try {
@@ -7669,9 +8615,9 @@ public class MainActivity extends Activity {
                 bmp.compress(Bitmap.CompressFormat.JPEG, 85, out);
                 pendingImage = out.toByteArray();
                 pendingImageMime = "image/jpeg";
-                attachLabel.setText("🖼️ ছবি attach হয়েছে — এখন message পাঠাও");
+                attachLabel.setText(ui("🖼️ ছবি attach হয়েছে — এখন message পাঠান"));
             } catch (Exception e) {
-                Toast.makeText(this, "❌ " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                Toast.makeText(this,ui( "❌ " + e.getMessage()), Toast.LENGTH_SHORT).show();
             }
         }
     }
@@ -7683,16 +8629,18 @@ public class MainActivity extends Activity {
         if (requestCode == REQ_AUDIO) {
             if (grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startVoice();
+                if (livePendingPermission && liveCall) {
+                    livePendingPermission = false; startGeminiLive();
+                } else startVoice();
             } else if (!shouldShowRequestPermissionRationale(
                     Manifest.permission.RECORD_AUDIO)) {
-                Toast.makeText(this,
+                Toast.makeText(this,ui(
                         "Microphone permission বন্ধ করা আছে — Settings > Apps > "
-                        + "ChatM Social > Permissions থেকে Microphone চালু করো",
+                        + "ChatM Social > Permissions থেকে Microphone চালু করুন"),
                         Toast.LENGTH_LONG).show();
             } else {
-                Toast.makeText(this,
-                        "Microphone permission ছাড়া voice হবে না — আবার mic চাপ দিয়ে Allow করো",
+                Toast.makeText(this,ui(
+                        "Microphone permission ছাড়া voice হবে না — আবার mic চাপ দিয়ে Allow করুন"),
                         Toast.LENGTH_LONG).show();
             }
         }
@@ -7722,7 +8670,8 @@ public class MainActivity extends Activity {
         // Browser is deliberately NOT paused: music/video keep playing
         // in background (BrowserService foreground + keep-alive JS).
         if (browserTool != null) browserTool.onAppPause();
-        stopVoice();
+        if (!liveCall) stopVoice();
+        else pauseLiveInstantTranscript(); // Gemini transcript continues in background
         super.onPause();
     }
 
@@ -7731,12 +8680,16 @@ public class MainActivity extends Activity {
         try { AdManager.get(this).resumeBanner(); } catch (Exception ignored) { }
         super.onResume();
         if (browserTool != null) browserTool.onAppResume();
+        if (liveCall) startLiveInstantTranscript();
     }
 
     @Override
     protected void onDestroy() {
         try { AdManager.get(this).destroyBanner(); } catch (Exception ignored) { }
         voiceGeneration++;
+        if (geminiLive != null) { geminiLive.stop(); geminiLive = null; }
+        LiveCallService.stop(this);
+        stopLiveInstantTranscript();
         setMicState(false);
         destroyRecognizer();
         super.onDestroy();

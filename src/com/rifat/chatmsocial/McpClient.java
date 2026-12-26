@@ -125,7 +125,7 @@ public class McpClient {
             String text = readAll(code >= 400 ? conn.getErrorStream() : conn.getInputStream());
             if (code == 401 || code == 403) {
                 throw new Exception("MCP auth failed (" + code
-                        + ") — Settings থেকে আবার Connect করো। " + snippet(text));
+                        + ") — Settings থেকে আবার Connect করুন। " + snippet(text));
             }
             if (code >= 400) {
                 throw new Exception("MCP error (" + code + "): " + snippet(text));

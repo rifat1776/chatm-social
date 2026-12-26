@@ -60,8 +60,8 @@ echo "== aapt2 link =="
   --auto-add-overlay \
   --min-sdk-version 24 \
   --target-sdk-version 34 \
-  --version-code 32 \
-  --version-name 4.7 \
+  --version-code 33 \
+  --version-name 4.8 \
   $RES_ZIPS
 
 echo "== collect library classes (excluding stale R classes) =="

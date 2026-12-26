@@ -137,7 +137,7 @@ public class McpAuth {
         }
 
         throw new Exception("এই MCP server-এর OAuth login খুঁজে পাওয়া গেল না। "
-                + "নিচে API key / Bearer token paste করে connect করো।");
+                + "নিচে API key / Bearer token paste করে connect করুন।");
     }
 
     /** RFC 8414 well-known insertion + plain append, OAuth then OIDC. */
@@ -233,7 +233,7 @@ public class McpAuth {
     public static JSONObject registerClient(Endpoints e) throws Exception {
         if (e.register == null || e.register.isEmpty()) {
             throw new Exception("এই server-এ auto registration নেই। "
-                    + "নিচে API key / Bearer token paste করে connect করো।");
+                    + "নিচে API key / Bearer token paste করে connect করুন।");
         }
         JSONObject body = new JSONObject();
         body.put("client_name", "ChatM Social");
