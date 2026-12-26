@@ -26,7 +26,7 @@
  * generationConfig top-level-এ দিলেও চলবে।
  *
  * দরকারি secret (wrangler secret put দিয়ে বসাতে হবে):
- *   GEMINI_API_KEY, GEMINI_API_KEY_2, gemini_api_key3..7 — আসল Gemini
+ *   GEMINI_API_KEY, GEMINI_API_KEY_2, gemini_api_key3..12 — আসল Gemini
  *                     key গুলো, কখনো code/GitHub-এ রাখা যাবে না
  *   APP_TOKEN       — app থেকে পাঠানো shared token (X-App-Token header)
  *
@@ -68,16 +68,16 @@ const DEFAULT_DAILY_LIMIT = 500; // প্রতি IP, প্রতিদিন
 const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024; // ছবি (base64) সহ request-এর জন্য
 const MAX_OUTPUT_TOKENS_CAP = 4096; // app-এর বর্তমান মানের সঙ্গে মিলিয়ে
 
-/** সব Gemini key, ক্রম অনুযায়ী: 1, 2, তারপর 3-7।
- *  Secret নামের দুই রকম লেখাই চলবে: GEMINI_API_KEY_3..7 এবং
- *  gemini_api_key3..7 (আর GEMINI_API_KEY3..7)। একই key দুই নামে
+/** সব Gemini key, ক্রম অনুযায়ী: 1, 2, তারপর 3-12।
+ *  Secret নামের দুই রকম লেখাই চলবে: GEMINI_API_KEY_3..12 এবং
+ *  gemini_api_key3..12 (আর GEMINI_API_KEY3..12)। একই key দুই নামে
  *  থাকলে একবারই try হবে। কোনো key code-এ নেই, সব Cloudflare secret। */
 function geminiKeys(env) {
   const candidates = [
     env.GEMINI_API_KEY, env.gemini_api_key,
     env.GEMINI_API_KEY_2, env.gemini_api_key2, env.GEMINI_API_KEY2,
   ];
-  for (let i = 3; i <= 7; i++) {
+  for (let i = 3; i <= 12; i++) {
     candidates.push(env[`GEMINI_API_KEY_${i}`], env[`gemini_api_key${i}`],
       env[`GEMINI_API_KEY${i}`], env[`gemini_api_key_${i}`]);
   }
@@ -821,7 +821,7 @@ async function handleImage(request, env, ctx) {
   }
   const steps = Math.min(8, Math.max(1,
     positiveInt(payload.steps, 4)));
-  // 1) Gemini Nano Banana 3 first, all keys (1-7) in order. Paid-tier/quota failure
+  // 1) Gemini Nano Banana 3 first, all keys (1-12) in order. Paid-tier/quota failure
   //    falls back silently to FLUX below.
   const imgKeys = geminiKeys(env);
   for (const key of imgKeys) {
