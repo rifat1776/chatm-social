@@ -1109,13 +1109,21 @@ async function tgSend(env, chatId, text, extra) {
   return last;
 }
 function tgKeyboard() {
-  return { reply_markup: { inline_keyboard: [
-    [{ text: "📱 APK বানাও", callback_data: "mode:apk" },
-     { text: "🖼 ছবি বানাও", callback_data: "mode:image" }],
-    [{ text: "📄 PDF বানাও", callback_data: "mode:pdf" },
-     { text: "📊 আমার Limit", callback_data: "limit" }],
-  ] } };
+  // Persistent reply buttons: সবসময় নিচে দেখা যাবে।
+  return { reply_markup: {
+    keyboard: [
+      [{ text: "📱 APK" }, { text: "🖼 Image" }],
+      [{ text: "📄 PDF" }, { text: "💬 Chat" }],
+    ],
+    resize_keyboard: true, is_persistent: true,
+  } };
 }
+const TG_BUTTONS = { "📱 apk": "apk", "🖼 image": "image",
+  "📄 pdf": "pdf", "💬 chat": "chat",
+  apk: "apk", image: "image", pdf: "pdf", chat: "chat" };
+const TG_MODE_ASK = { apk: "কী app বানাব? লিখুন — যেমন: একটা calculator app",
+  image: "কী ছবি বানাব? লিখুন — যেমন: গ্রামের সূর্যাস্ত",
+  pdf: "কী নিয়ে PDF বানাব? লিখুন — যেমন: মহাকাশ নিয়ে PDF" };
 async function tgQuota(env, kind, userId, limit) {
   if (!env.RATE_LIMIT_KV) return { allowed: true, used: 0, limit };
   const key = `${kind}:${dhakaDateKey(new Date())}:${userId}`;
@@ -1245,14 +1253,17 @@ async function tgInternalApi(env, origin, path, method, userId, body) {
 async function tgStartApk(env, origin, chatId, userId, prompt) {
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
   const appName = tgAppName(prompt);
+  const sent = await tgSend(env, chatId,
+    `📱 ${appName} বানাচ্ছি… 5%\nতৈরি হলে APK file এখানেই পাঠাব।`, tgKeyboard());
   const { status, data } = await tgInternalApi(env, origin, "/v1/apk/build",
     "POST", userId, { prompt, appName, userId });
   if (!data.ok) {
-    await tgSend(env, chatId, "❌ " + (data.error || "APK বানানো গেল না, আবার try করুন"));
+    const errText = "❌ " + (data.error || "APK বানানো গেল না, আবার try করুন");
+    if (sent && sent.result) await tgCall(env, "editMessageText", {
+      chat_id: chatId, message_id: sent.result.message_id, text: errText });
+    else await tgSend(env, chatId, errText);
     return;
   }
-  const sent = await tgSend(env, chatId,
-    `📱 ${appName} বানাচ্ছি… ${data.percent || 5}%\nতৈরি হলে APK file এখানেই পাঠাব।`);
   const messageId = sent && sent.result ? sent.result.message_id : null;
   if (env.RATE_LIMIT_KV) {
     await env.RATE_LIMIT_KV.put("tgpending:" + data.buildId, JSON.stringify({
@@ -1528,10 +1539,12 @@ async function handleTelegramWebhook(request, env, ctx, url) {
         const mode = cq.data.slice(5);
         if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(
           "tgmode:" + userId, mode, { expirationTtl: 600 });
-        const ask = { apk: "কী app বানাব? লিখুন — যেমন: একটা calculator app",
-          image: "কী ছবি বানাব? লিখুন — যেমন: গ্রামের সূর্যাস্ত",
-          pdf: "কী নিয়ে PDF বানাব? লিখুন — যেমন: মহাকাশ নিয়ে PDF" }[mode];
-        await tgSend(env, chatId, ask || "লিখুন।");
+        if (mode === "chat") {
+          if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
+          await tgSend(env, chatId, "💬 Chat করুন, প্রশ্ন লিখুন।", tgKeyboard());
+        } else {
+          await tgSend(env, chatId, TG_MODE_ASK[mode] || "লিখুন।");
+        }
       }
       return json(env, { ok: true });
     }
@@ -1561,6 +1574,18 @@ async function handleTelegramWebhook(request, env, ctx, url) {
     if (/^\/cancel\b/.test(low)) {
       if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
       await tgSend(env, chatId, "ঠিক আছে, বাদ দেওয়া হলো।");
+      return json(env, { ok: true });
+    }
+    const buttonMode = TG_BUTTONS[low];
+    if (buttonMode) {
+      if (buttonMode === "chat") {
+        if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
+        await tgSend(env, chatId, "💬 Chat করুন, প্রশ্ন লিখুন।", tgKeyboard());
+      } else {
+        if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(
+          "tgmode:" + userId, buttonMode, { expirationTtl: 600 });
+        await tgSend(env, chatId, TG_MODE_ASK[buttonMode], tgKeyboard());
+      }
       return json(env, { ok: true });
     }
     if (/(ডেভেলপার|developer|কে তৈরি|কে বানিয়|who made|who created|tomake ke)/i.test(cleanText)
