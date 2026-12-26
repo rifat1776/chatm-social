@@ -1211,7 +1211,15 @@ async function handleTelegramStatus(request, env) {
     return json(env, { ok: false, telegramConfigured: false }, 503);
   const me = await tgCall(env, "getMe", {});
   const info = await tgCall(env, "getWebhookInfo", {});
+  let channelBotStatus = null;
+  if (me && me.result) {
+    const cm = await tgCall(env, "getChatMember",
+      { chat_id: TG_CHANNEL, user_id: me.result.id });
+    channelBotStatus = cm && cm.result ? cm.result.status
+      : ("error: " + ((cm && cm.description) || "unknown"));
+  }
   return json(env, { ok: Boolean(me && me.ok), telegramConfigured: true,
+    channel: TG_CHANNEL, channelBotStatus,
     bot: me && me.result ? "@" + me.result.username : null,
     webhookUrl: info && info.result ? info.result.url : null,
     pendingUpdates: info && info.result ? info.result.pending_update_count : null,
