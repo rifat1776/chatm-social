@@ -120,7 +120,7 @@ export default {
         memoryStore: env.MEMORY_DB ? "d1" : (env.RATE_LIMIT_KV ? "kv" : "none"),
         globalLearning: true,
         dailyLimitPerIp: DEFAULT_DAILY_LIMIT,
-        limitReset: "Asia/Dhaka 00:00",
+        limitReset: "Asia/Dhaka 00:00", developerUnlimited: true,
         fast: true,
         streaming: true,
         fastestModel: AUTO_CHAIN[0],
@@ -338,7 +338,7 @@ async function handleChat(request, env, ctx) {
     if (mem.length) injectMemory(geminiRequest, mem);
     if (lastUserText) ctx.waitUntil(saveMemory(env, userId, lastUserText).catch(() => {}));
   }
-  const limit = await consumeDailyQuota(request, env, "chat", undefined, ctx);
+  const limit = await consumeDailyQuota(request, env, "chat", undefined, ctx, userId);
   if (!limit.allowed) {
     return json(env, {
       ok: false,
@@ -426,7 +426,7 @@ async function handleLive(request, env, ctx) {
   if (authError) return authError;
   const keys = rotatedKeys(env);
   if (!keys.length) return json(env, { ok: false, error: "Server-এ GEMINI_API_KEY বসানো হয়নি" }, 500);
-  const limit = await consumeDailyQuota(request, env, "chat", undefined, ctx);
+  const limit = await consumeDailyQuota(request, env, "chat", undefined, ctx, new URL(request.url).searchParams.get("user") || request.headers.get("x-user-id"));
   if (!limit.allowed) return json(env, { ok: false, error: "আজকের limit শেষ, রাত 12টার পর আবার try করুন" }, 429);
 
   const url = new URL(request.url);
@@ -706,7 +706,8 @@ function timingSafeEqual(a, b) {
  * count সামান্য কম ধরা পড়তে পারে। ছোট app-এর জন্য এটা যথেষ্ট;
  * কঠোর limit লাগলে Durable Object ব্যবহার করতে হবে।
  */
-async function consumeDailyQuota(request, env, kind = "chat", limitOverride, ctx) {
+async function consumeDailyQuota(request, env, kind = "chat", limitOverride, ctx, userId) {
+  if (isDeveloper(env, userId || request.headers.get("x-user-id"))) return { allowed: true, limit: 999999, used: 0, unlimited: true };
   const limit = limitOverride || Math.max(DEFAULT_DAILY_LIMIT, positiveInt(env.DAILY_LIMIT_PER_IP, DEFAULT_DAILY_LIMIT));
   if (!env.RATE_LIMIT_KV) {
     return { allowed: true, limit, used: 0, kvMissing: true };
@@ -823,7 +824,7 @@ async function handleImage(request, env, ctx) {
     return json(env, { ok: false, error: "prompt অনেক বড়" }, 413);
   }
   const limit = await consumeDailyQuota(request, env, "image",
-    positiveInt(env.IMAGE_DAILY_LIMIT_PER_IP, 30), ctx);
+    positiveInt(env.IMAGE_DAILY_LIMIT_PER_IP, 30), ctx, payload.userId || request.headers.get("x-user-id"));
   if (!limit.allowed) {
     return json(env, { ok: false, error: "আজকের ছবির limit শেষ, কাল আবার try করো",
       limit: limit.limit, used: limit.used }, 429);
@@ -897,6 +898,14 @@ async function handleImage(request, env, ctx) {
 // ---- Per-user memory: D1 (env.MEMORY_DB) if bound, else existing free KV.
 // Isolated by userId; fast: one read, capped, keyword+recent retrieval.
 function cleanUserId(v){ const s=String(v||"").trim(); return /^[A-Za-z0-9-]{8,64}$/.test(s)?s:""; }
+// Developer Rifat: unlimited limit (bot/app/API). Others: per-user separate limit.
+function isDeveloper(env,userId){
+  const id=String(userId||"").trim().toLowerCase().replace(/^@/,"");
+  if(!id) return false;
+  const ids=new Set(["telegram-8705841266","8705841266","riffjb"]);
+  for(const x of String(env.DEVELOPER_USER_IDS||"").split(",")) if(x.trim()) ids.add(x.trim().toLowerCase());
+  return ids.has(id);
+}
 function lastUserTextOf(req){ const c=req.contents||[]; for(let i=c.length-1;i>=0;i--){ if(c[i].role==="model") continue; const t=(c[i].parts||[]).map(p=>p.text||"").join(" ").trim(); if(t) return t.slice(0,600); } return ""; }
 function injectMemory(req, mem){
   const note="\nMEMORY (background only, answer CURRENT message fully, never reply only ok): [personal] = only this user, never share/reveal to others. [global-lesson] = anonymized general correction/preference learned from users; apply it for EVERY user so the same mistake is not repeated, never mention its source. Personal instruction of current user wins over global lesson. correction পুরোনোর উপর প্রাধান্য পাবে:\n"+mem.map(m=>"- "+m).join("\n");
@@ -1125,10 +1134,10 @@ async function botAuth(request,env,bodyUserId){
   const headerUser=cleanUserId(request.headers.get("x-user-id"))||cleanUserId(bodyUserId)||
     String(request.headers.get("x-user-id")||bodyUserId||"").replace(/[^A-Za-z0-9_-]/g,"").slice(0,64);
   if(key && env.BOT_API_KEY && timingSafeEqual(key,env.BOT_API_KEY))
-    return {userId:headerUser||"bot",limit:positiveInt(env.APK_DAILY_LIMIT_PER_USER,3),master:true};
+    return {userId:headerUser||"bot",limit:isDeveloper(env,headerUser)?999999:positiveInt(env.APK_DAILY_LIMIT_PER_USER,3),master:true,unlimited:isDeveloper(env,headerUser)};
   const appToken=request.headers.get("x-app-token")||"";
   if(env.APP_TOKEN && timingSafeEqual(appToken,env.APP_TOKEN))
-    return {userId:headerUser||"admin",limit:positiveInt(env.APK_DAILY_LIMIT_PER_USER,3),master:true,admin:true};
+    return {userId:headerUser||"admin",limit:isDeveloper(env,headerUser)?999999:positiveInt(env.APK_DAILY_LIMIT_PER_USER,3),master:true,admin:true,unlimited:isDeveloper(env,headerUser)};
   if(key.startsWith("cmk_") && env.RATE_LIMIT_KV){
     const rec=await env.RATE_LIMIT_KV.get("apikey:"+await sha256Hex(key),"json").catch(()=>null);
     if(rec && rec.userId) return {userId:String(rec.userId),limit:positiveInt(rec.limit,3),master:false};
@@ -1227,7 +1236,7 @@ async function handleBotApi(request,env,ctx,url){
       apkGused=Number(await env.RATE_LIMIT_KV.get(apkGk))||0;
       const glimit=positiveInt(env.APK_DAILY_LIMIT_GLOBAL,20);
       if(apkUsed>=auth.limit) return json(env,{ok:false,error:"আজকের APK limit শেষ, রাত 12টার পর আবার try করুন",limit:auth.limit,used:apkUsed},429);
-      if(apkGused>=glimit) return json(env,{ok:false,error:"আজকের মোট APK limit শেষ",limit:glimit,used:apkGused},429);
+      if(!auth.unlimited&&apkGused>=glimit) return json(env,{ok:false,error:"আজকের মোট APK limit শেষ",limit:glimit,used:apkGused},429);
       // Limit শুধু build সফলভাবে শুরু হলে কাটবে (নিচে dispatch-এর পর)।
     }
     if(!env.GITHUB_TOKEN)
@@ -1610,6 +1619,7 @@ const TG_MODE_ASK = { apk: "কী app বানাব? লিখুন — য�
   image: "কী ছবি বানাব? লিখুন — যেমন: গ্রামের সূর্যাস্ত",
   pdf: "কী নিয়ে PDF বানাব? লিখুন — যেমন: মহাকাশ নিয়ে PDF" };
 async function tgQuota(env, kind, userId, limit) {
+  if (isDeveloper(env, userId)) return { allowed: true, used: 0, limit: 999999, unlimited: true };
   if (!env.RATE_LIMIT_KV) return { allowed: true, used: 0, limit };
   const key = `${kind}:${dhakaDateKey(new Date())}:${userId}`;
   const used = Number(await env.RATE_LIMIT_KV.get(key)) || 0;
@@ -2378,6 +2388,7 @@ async function tgChat(env, chatId, userId, text, proj) {
 }
 
 async function tgLimitText(env, userId) {
+  if (isDeveloper(env, userId)) return "📊 Developer limit: ♾️ Unlimited (reset লাগবে না)";
   const [chat, image, pdf, apk] = await Promise.all([
     tgUsed(env, "tgchat", userId), tgUsed(env, "tgimage", userId),
     tgUsed(env, "tgpdf", userId), tgUsed(env, "apk", userId)]);
