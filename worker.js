@@ -115,6 +115,8 @@ export default {
         liveModel: LIVE_MODELS[0],
         liveVoice: "Aoede",
         apkApi: true,
+        apkProgress: "github-actions-steps",
+        apkProgressPollSeconds: 5,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
@@ -204,8 +206,8 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    // প্রতি মিনিটে pending APK build check: percentage update + তৈরি হলে
-    // Telegram-এ APK file পাঠানো।
+    // Cron প্রতি মিনিটে শুরু হয়, ভেতরে ~৫ সেকেন্ড পরপর GitHub Actions-এর
+    // আসল step check করে percentage update + তৈরি হলে APK file পাঠানো।
     ctx.waitUntil(tgCheckPending(env,
       "https://chatm-server.rifathossainraa17.workers.dev"));
   },
@@ -913,6 +915,119 @@ function randomId(prefix){
   const a=new Uint8Array(12); crypto.getRandomValues(a);
   return prefix+[...a].map(b=>b.toString(16).padStart(2,"0")).join("");
 }
+// ---- Real-time APK progress from actual GitHub Actions steps ----
+// Percent = weighted sum of steps GitHub reports as completed (success/
+// skipped). It never advances on elapsed time alone; the current step name
+// is shown as the stage while that step is running. Weights are the percent
+// reached when that step finishes. Both the split-step workflow and the
+// older monolithic workflow step names are recognised.
+function apkStepWeight(name){
+  const n=String(name||"").toLowerCase();
+  if(n.startsWith("set up job")) return 12;
+  if(n.startsWith("prepare build tools")) return 20;
+  if(n.startsWith("set up java")||n.startsWith("setup java")) return 28;
+  if(n.startsWith("write app source")) return 30;
+  if(n.startsWith("compile resources")) return 42;
+  if(n.startsWith("compile and sign")) return 88;
+  if(n.startsWith("compile java")) return 60;
+  if(n.startsWith("create dex")) return 72;
+  if(n.startsWith("package and align")) return 80;
+  if(n.startsWith("sign apk")) return 88;
+  if(n.startsWith("publish apk")) return 96;
+  if(n.startsWith("post ")) return 97;
+  if(n.startsWith("complete job")) return 98;
+  return 0;
+}
+function apkStageText(name){
+  const n=String(name||"").toLowerCase();
+  if(n.startsWith("set up job")) return "GitHub build machine তৈরি হচ্ছে";
+  if(n.startsWith("prepare build tools")) return "Build tools তৈরি হচ্ছে";
+  if(n.startsWith("set up java")||n.startsWith("setup java")) return "Java setup হচ্ছে";
+  if(n.startsWith("write app source")) return "App code বসানো হচ্ছে";
+  if(n.startsWith("compile resources")) return "App resources compile হচ্ছে";
+  if(n.startsWith("compile and sign")) return "APK compile ও sign হচ্ছে";
+  if(n.startsWith("compile java")) return "Java code compile হচ্ছে";
+  if(n.startsWith("create dex")) return "DEX তৈরি হচ্ছে";
+  if(n.startsWith("package and align")) return "APK package হচ্ছে";
+  if(n.startsWith("sign apk")) return "APK sign হচ্ছে";
+  if(n.startsWith("publish apk")) return "APK upload হচ্ছে";
+  if(n.startsWith("post ")||n.startsWith("complete job")) return "Build শেষ হচ্ছে";
+  return name ? ("চলছে: "+name) : "Build চলছে";
+}
+async function ghApi(env,path){
+  const headers={"user-agent":"chatm-server",accept:"application/vnd.github+json",
+    "x-github-api-version":"2022-11-28"};
+  if(env.GITHUB_TOKEN) headers.authorization="Bearer "+env.GITHUB_TOKEN;
+  const r=await fetch("https://api.github.com"+path,
+    {headers,signal:AbortSignal.timeout(8000)});
+  if(!r.ok) return null;
+  return r.json().catch(()=>null);
+}
+async function apkBuildProgress(env,repo,id,rec){
+  const out={status:"building",percent:5,stage:"GitHub-এ build শুরু হচ্ছে",
+    currentStep:null,completedSteps:0,totalSteps:0,steps:[],
+    runId:rec&&rec.runId?rec.runId:null,runUrl:null,publishDone:false};
+  if(!env.GITHUB_TOKEN){ out.stage="Build চলছে"; return out; }
+  try{
+    if(!out.runId){
+      const d=await ghApi(env,`/repos/${repo}/actions/workflows/apk-build.yml/runs?event=workflow_dispatch&per_page=15`);
+      const run=((d&&d.workflow_runs)||[]).find(x=>
+        (x.display_title||"").includes(id)||(x.name||"").includes(id));
+      if(run){
+        out.runId=run.id; out.runUrl=run.html_url||null;
+        out.runStatus=run.status;
+        if(run.status==="queued"||run.status==="waiting"||run.status==="requested"||run.status==="pending"){
+          out.status="queued"; out.percent=8; out.stage="GitHub queue-তে অপেক্ষা করছে";
+          if(rec&&env.RATE_LIMIT_KV){ rec.runId=run.id;
+            await env.RATE_LIMIT_KV.put("apkbuild:"+id,JSON.stringify(rec),{expirationTtl:604800}).catch(()=>{}); }
+          return out;
+        }
+        if(rec&&env.RATE_LIMIT_KV){ rec.runId=run.id;
+          await env.RATE_LIMIT_KV.put("apkbuild:"+id,JSON.stringify(rec),{expirationTtl:604800}).catch(()=>{}); }
+      } else {
+        return out; // run এখনো API-তে আসেনি; percent বাড়ানো হবে না
+      }
+    }
+    const jd=await ghApi(env,`/repos/${repo}/actions/runs/${out.runId}/jobs?per_page=10`);
+    const job=((jd&&jd.jobs)||[])[0];
+    if(!job){ out.percent=10; out.stage="GitHub build শুরু হচ্ছে"; return out; }
+    out.runUrl=job.html_url||out.runUrl;
+    const steps=(job.steps||[]).slice().sort((a,b)=>(a.number||0)-(b.number||0));
+    out.steps=steps.map(s=>({name:s.name,status:s.status,conclusion:s.conclusion||null}));
+    out.totalSteps=steps.length;
+    let weight=0,current=null,failed=null;
+    for(const s of steps){
+      if(s.status==="completed"&&(s.conclusion==="success"||s.conclusion==="skipped")){
+        out.completedSteps++;
+        weight=Math.max(weight,apkStepWeight(s.name));
+        if(String(s.name||"").toLowerCase().startsWith("publish apk")) out.publishDone=true;
+      } else if(s.status==="in_progress"&&!current) current=s;
+      else if(s.status==="completed"&&s.conclusion==="failure"&&!failed) failed=s;
+    }
+    if(job.status==="completed"&&job.conclusion==="success") out.publishDone=true;
+    if(failed||(job.status==="completed"&&job.conclusion&&job.conclusion!=="success")){
+      out.status="failed";
+      out.percent=Math.max(5,weight);
+      out.currentStep=failed?failed.name:null;
+      out.stage="ব্যর্থ ধাপ: "+(failed?failed.name:"build");
+      return out;
+    }
+    if(job.status==="queued"||job.status==="waiting"||job.status==="pending"){
+      out.status="queued"; out.percent=Math.max(8,weight);
+      out.stage="GitHub queue-তে অপেক্ষা করছে"; return out;
+    }
+    if(job.status==="completed"&&job.conclusion==="success"){
+      out.percent=98; out.stage="APK তৈরি, download যাচাই হচ্ছে"; return out;
+    }
+    out.status="building";
+    out.percent=Math.max(10,weight);
+    out.currentStep=current?current.name:null;
+    out.stage=current?apkStageText(current.name):"Build চলছে";
+    return out;
+  }catch{
+    return out;
+  }
+}
 async function botAuth(request,env,bodyUserId){
   const apiKey=(request.headers.get("x-api-key")||"").trim();
   const bearer=(request.headers.get("authorization")||"").replace(/^Bearer\s+/i,"").trim();
@@ -1014,10 +1129,11 @@ async function handleBotApi(request,env,ctx,url){
     const rec={buildId,userId:auth.userId,appName,prompt:prompt.slice(0,300),created:Date.now(),status:"queued"};
     if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkbuild:"+buildId,JSON.stringify(rec),{expirationTtl:604800});
     const base=new URL(request.url).origin;
-    return json(env,{ok:true,buildId,status:"queued",percent:5,appName,
+    return json(env,{ok:true,buildId,status:"queued",percent:8,appName,
+      stage:"GitHub queue-তে পাঠানো হয়েছে",
       statusUrl:base+"/v1/apk/status?id="+buildId,
       downloadUrl:base+"/v1/apk/download?id="+buildId,
-      note:"Status poll করুন, percent 100 হলে downloadUrl থেকে APK নিন (3-5 মিনিট)"},202);
+      note:"Status ৫ সেকেন্ড পরপর poll করুন; percent আসল GitHub Actions step অনুযায়ী বাড়বে, 100 হলে downloadUrl থেকে APK নিন"},202);
   }
   if((path==="/v1/apk/status"||path==="/v1/apk/download") && request.method==="GET"){
     const auth=await botAuth(request,env,url.searchParams.get("userId"));
@@ -1030,31 +1146,27 @@ async function handleBotApi(request,env,ctx,url){
       return json(env,{ok:false,error:"এই build আপনার নয়"},403);
     const repo=env.GITHUB_REPO||APK_REPO_DEFAULT;
     const assetUrl=`https://github.com/${repo}/releases/download/apk-builds/apk-${id}.apk`;
-    // Done? public asset HEAD (no token needed)
-    let done=false;
-    try{ const h=await fetch(assetUrl,{method:"HEAD",redirect:"follow"}); done=h.ok; }catch{}
+    const assetDone=async()=>{ try{
+      const h=await fetch(assetUrl,{method:"HEAD",redirect:"follow",
+        signal:AbortSignal.timeout(8000)}); return h.ok; }catch{ return false; } };
     if(path.endsWith("/download")){
-      if(!done) return json(env,{ok:false,status:"building",error:"APK এখনো তৈরি হয়নি, status দেখুন"},409);
+      if(!(await assetDone())) return json(env,{ok:false,status:"building",error:"APK এখনো তৈরি হয়নি, status দেখুন"},409);
       return Response.redirect(assetUrl,302);
     }
-    if(done) return json(env,{ok:true,buildId:id,status:"done",percent:100,
-      downloadUrl:new URL(request.url).origin+"/v1/apk/download?id="+id,apkUrl:assetUrl});
-    // Estimate percent from GitHub run state + elapsed
-    let status="building",percent=20;
-    const elapsedMin=rec?Math.max(0,(Date.now()-rec.created)/60000):1;
-    percent=Math.min(90,Math.round(15+elapsedMin*18));
-    try{
-      const headers={"user-agent":"chatm-server",accept:"application/vnd.github+json"};
-      if(env.GITHUB_TOKEN) headers.authorization="Bearer "+env.GITHUB_TOKEN;
-      const r=await fetch(`https://api.github.com/repos/${repo}/actions/runs?per_page=20`,{headers});
-      if(r.ok){ const d=await r.json();
-        const run=(d.workflow_runs||[]).find(x=>(x.name||"").includes(id)||(x.display_title||"").includes(id));
-        if(run){ if(run.status==="queued"){status="queued";percent=10;}
-          else if(run.status==="completed"&&run.conclusion!=="success"){status="failed";percent=100;}
-          else status="building"; }
-      }
-    }catch{}
-    return json(env,{ok:status!=="failed",buildId:id,status,percent,
+    // Real progress: actual GitHub Actions job steps, not elapsed time.
+    const prog=await apkBuildProgress(env,repo,id,rec);
+    // Asset HEAD শুধু publish শেষ হলে (বা run খুঁজে না পেলে) — প্রতি poll-এ নয়।
+    if(prog.publishDone||!prog.runId){
+      if(await assetDone()) return json(env,{ok:true,buildId:id,status:"done",percent:100,
+        stage:"APK তৈরি",appName:rec?rec.appName:undefined,
+        completedSteps:prog.completedSteps,totalSteps:prog.totalSteps,steps:prog.steps,
+        runId:prog.runId,runUrl:prog.runUrl,
+        downloadUrl:new URL(request.url).origin+"/v1/apk/download?id="+id,apkUrl:assetUrl});
+    }
+    return json(env,{ok:prog.status!=="failed",buildId:id,status:prog.status,
+      percent:prog.percent,stage:prog.stage,currentStep:prog.currentStep,
+      completedSteps:prog.completedSteps,totalSteps:prog.totalSteps,steps:prog.steps,
+      runId:prog.runId,runUrl:prog.runUrl,
       appName:rec?rec.appName:undefined});
   }
   if(path==="/v1/me" && request.method==="GET"){
@@ -1291,11 +1403,15 @@ async function tgInternalApi(env, origin, path, method, userId, body) {
   return { status: resp.status, data: await resp.json().catch(() => ({})) };
 }
 
-async function tgStartApk(env, origin, chatId, userId, prompt) {
+const tgSleep=(ms)=>new Promise(r=>setTimeout(r,ms));
+function tgProgressText(appName,percent,stage){
+  return `📱 ${appName} বানাচ্ছি… ${percent}%\n${stage||"Build চলছে"}\nতৈরি হলে APK file এখানেই পাঠাব।`;
+}
+async function tgStartApk(env, origin, chatId, userId, prompt, ctx) {
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
   const appName = tgAppName(prompt);
   const sent = await tgSend(env, chatId,
-    `📱 ${appName} বানাচ্ছি… 5%\nতৈরি হলে APK file এখানেই পাঠাব।`, tgKeyboard());
+    tgProgressText(appName, 2, "App code বানাচ্ছি"), tgKeyboard());
   const { status, data } = await tgInternalApi(env, origin, "/v1/apk/build",
     "POST", userId, { prompt, appName, userId });
   if (!data.ok) {
@@ -1306,62 +1422,106 @@ async function tgStartApk(env, origin, chatId, userId, prompt) {
     return;
   }
   const messageId = sent && sent.result ? sent.result.message_id : null;
+  const rec = { buildId: data.buildId, chatId, messageId, userId, appName,
+    created: Date.now(), lastPercent: data.percent || 8,
+    lastStage: data.stage || "GitHub queue-তে পাঠানো হয়েছে" };
+  if (messageId) await tgCall(env, "editMessageText", {
+    chat_id: chatId, message_id: messageId,
+    text: tgProgressText(appName, rec.lastPercent, rec.lastStage) });
   if (env.RATE_LIMIT_KV) {
-    await env.RATE_LIMIT_KV.put("tgpending:" + data.buildId, JSON.stringify({
-      buildId: data.buildId, chatId, messageId, userId, appName,
-      created: Date.now(), lastPercent: data.percent || 5 }),
-      { expirationTtl: 3600 });
+    await env.RATE_LIMIT_KV.put("tgpending:" + data.buildId,
+      JSON.stringify(rec), { expirationTtl: 3600 });
+  }
+  // সঙ্গে সঙ্গে ~৫ সেকেন্ড পরপর আসল step অনুযায়ী update; cron backup থাকবে।
+  if (ctx && ctx.waitUntil) ctx.waitUntil(tgWatchBuild(env, origin, rec));
+}
+// Terminal message (APK file / failure) যেন দুই watcher মিলে দুবার না পাঠায়।
+async function tgClaimTerminal(env, buildId) {
+  if (!env.RATE_LIMIT_KV) return true;
+  const key = "tgclaim:" + buildId;
+  const prev = Number(await env.RATE_LIMIT_KV.get(key).catch(() => 0)) || 0;
+  if (prev && Date.now() - prev < 90000) return false;
+  await env.RATE_LIMIT_KV.put(key, String(Date.now()), { expirationTtl: 3600 });
+  return true;
+}
+// একটা pending build একবার check; শেষ হলে true।
+async function tgCheckOne(env, origin, rec) {
+  const key = "tgpending:" + rec.buildId;
+  const { data } = await tgInternalApi(env, origin,
+    "/v1/apk/status?id=" + encodeURIComponent(rec.buildId), "GET",
+    rec.userId, null);
+  const ageMin = (Date.now() - rec.created) / 60000;
+  if (data.status === "done" && data.apkUrl) {
+    if (!(await tgClaimTerminal(env, rec.buildId))) return false;
+    if (rec.messageId) await tgCall(env, "editMessageText", {
+      chat_id: rec.chatId, message_id: rec.messageId,
+      text: `📱 ${rec.appName} বানানো শেষ… 100%` });
+    const caption = `✅ ${rec.appName} তৈরি। Install করতে file-এ tap করুন।`;
+    let doc = await tgCall(env, "sendDocument", {
+      chat_id: rec.chatId, document: data.apkUrl, caption });
+    if (!doc || !doc.ok) {
+      // URL দিয়ে না গেলে APK file নিজে download করে upload (50 MB limit)।
+      try {
+        const r = await fetch(data.apkUrl, { redirect: "follow" });
+        const bytes = await r.arrayBuffer();
+        if (r.ok && bytes.byteLength > 0 && bytes.byteLength < 50 * 1024 * 1024)
+          doc = await tgUpload(env, "sendDocument",
+            { chat_id: rec.chatId, caption }, "document", bytes,
+            rec.appName.replace(/[^A-Za-z0-9 ]/g, "").trim().replace(/\s+/g, "-") + ".apk",
+            "application/vnd.android.package-archive");
+      } catch {}
+    }
+    if (doc && doc.ok) {
+      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete(key);
+      return true;
+    }
+    return false; // claim মেয়াদ শেষ হলে cron আবার try করবে
+  }
+  if (data.status === "failed" || ageMin > 15) {
+    if (!(await tgClaimTerminal(env, rec.buildId))) return false;
+    await tgSend(env, rec.chatId,
+      "❌ APK বানানো যায়নি" + (data.stage ? " (" + data.stage + ")" : "") +
+      ", আবার try করুন।");
+    if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete(key);
+    return true;
+  }
+  const percent = Math.max(rec.lastPercent || 2, data.percent || 5);
+  const stage = data.stage || rec.lastStage || "Build চলছে";
+  if (rec.messageId && (percent !== rec.lastPercent || stage !== rec.lastStage)) {
+    await tgCall(env, "editMessageText", { chat_id: rec.chatId,
+      message_id: rec.messageId,
+      text: tgProgressText(rec.appName, percent, stage) });
+    rec.lastPercent = percent;
+    rec.lastStage = stage;
+    if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(key,
+      JSON.stringify(rec), { expirationTtl: 3600 });
+  }
+  return false;
+}
+// Build শুরুর পরপরই প্রায় ১ মিনিট ধরে ৪-৫ সেকেন্ড পরপর update।
+async function tgWatchBuild(env, origin, rec) {
+  for (let i = 0; i < 12; i++) {
+    if (await tgCheckOne(env, origin, rec).catch(() => false)) return;
+    await tgSleep(4000);
   }
 }
+// Cron (প্রতি মিনিট) থেকে: মিনিটজুড়ে ~৫ সেকেন্ড পরপর সব pending check,
+// যাতে percentage real-time-এ বাড়ে, মিনিটে একবার নয়।
 async function tgCheckPending(env, origin) {
   if (!env.RATE_LIMIT_KV || !env.TELEGRAM_BOT_TOKEN) return;
   const list = await env.RATE_LIMIT_KV.list({ prefix: "tgpending:", limit: 50 })
     .catch(() => null);
-  if (!list) return;
+  if (!list || !list.keys.length) return;
+  let active = [];
   for (const k of list.keys) {
     const rec = await env.RATE_LIMIT_KV.get(k.name, "json").catch(() => null);
-    if (!rec) continue;
-    const { data } = await tgInternalApi(env, origin,
-      "/v1/apk/status?id=" + encodeURIComponent(rec.buildId), "GET",
-      rec.userId, null);
-    const ageMin = (Date.now() - rec.created) / 60000;
-    if (data.status === "done" && data.apkUrl) {
-      if (rec.messageId) await tgCall(env, "editMessageText", {
-        chat_id: rec.chatId, message_id: rec.messageId,
-        text: `📱 ${rec.appName} বানানো শেষ… 100%` });
-      const caption = `✅ ${rec.appName} তৈরি। Install করতে file-এ tap করুন।`;
-      let doc = await tgCall(env, "sendDocument", {
-        chat_id: rec.chatId, document: data.apkUrl, caption });
-      if (!doc || !doc.ok) {
-        // URL দিয়ে না গেলে APK file নিজে download করে upload (50 MB limit)।
-        try {
-          const r = await fetch(data.apkUrl, { redirect: "follow" });
-          const bytes = await r.arrayBuffer();
-          if (r.ok && bytes.byteLength > 0 && bytes.byteLength < 50 * 1024 * 1024)
-            doc = await tgUpload(env, "sendDocument",
-              { chat_id: rec.chatId, caption }, "document", bytes,
-              rec.appName.replace(/[^A-Za-z0-9 ]/g, "").trim().replace(/\s+/g, "-") + ".apk",
-              "application/vnd.android.package-archive");
-        } catch {}
-      }
-      if (doc && doc.ok) await env.RATE_LIMIT_KV.delete(k.name);
-      continue;
-    }
-    if (data.status === "failed" || ageMin > 15) {
-      await tgSend(env, rec.chatId,
-        "❌ APK বানানো যায়নি, আবার try করুন। Limit ফেরত পেতে বিকেল 3টার পর আবার হবে।");
-      await env.RATE_LIMIT_KV.delete(k.name);
-      continue;
-    }
-    const percent = Math.max(rec.lastPercent || 5, data.percent || 20);
-    if (rec.messageId && percent !== rec.lastPercent) {
-      await tgCall(env, "editMessageText", { chat_id: rec.chatId,
-        message_id: rec.messageId,
-        text: `📱 ${rec.appName} বানাচ্ছি… ${percent}%\nতৈরি হলে APK file এখানেই পাঠাব।` });
-      rec.lastPercent = percent;
-      await env.RATE_LIMIT_KV.put(k.name, JSON.stringify(rec),
-        { expirationTtl: 3600 });
-    }
+    if (rec) active.push(rec);
+  }
+  for (let round = 0; round < 10 && active.length; round++) {
+    const results = await Promise.all(active.map(rec =>
+      tgCheckOne(env, origin, rec).catch(() => false)));
+    active = active.filter((_, i) => !results[i]);
+    if (active.length && round < 9) await tgSleep(4000);
   }
 }
 
@@ -1677,7 +1837,7 @@ async function handleTelegramWebhook(request, env, ctx, url) {
         image: "কী ছবি বানাব? লিখুন।", pdf: "কী নিয়ে PDF বানাব? লিখুন।" }[intent]);
       return json(env, { ok: true });
     }
-    if (intent === "apk") await tgStartApk(env, origin, chatId, userId, prompt);
+    if (intent === "apk") await tgStartApk(env, origin, chatId, userId, prompt, ctx);
     else if (intent === "image") await tgImage(env, chatId, userId, prompt);
     else if (intent === "pdf") await tgPdf(env, chatId, userId, prompt);
     else await tgChat(env, chatId, userId, cleanText);

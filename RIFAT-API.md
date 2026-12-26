@@ -19,17 +19,22 @@ POST /v1/keys   (X-App-Token)
 ```
 POST /v1/apk/build   (X-Api-Key অথবা X-App-Token + X-User-Id)
 {"prompt":"একটা calculator app বানাও","appName":"Calculator","userId":"telegram-123"}
--> 202 {"ok":true,"buildId":"b...","status":"queued","percent":5,
+-> 202 {"ok":true,"buildId":"b...","status":"queued","percent":8,
         "statusUrl":".../v1/apk/status?id=b...","downloadUrl":".../v1/apk/download?id=b..."}
 ```
 
 ## Status / percentage
 ```
 GET /v1/apk/status?id=b...   (একই auth)
--> {"ok":true,"status":"building","percent":55}
+-> {"ok":true,"status":"building","percent":42,"stage":"Java code compile হচ্ছে",
+    "currentStep":"Compile Java code","completedSteps":4,"totalSteps":10,"steps":[...]}
 -> {"ok":true,"status":"done","percent":100,"downloadUrl":"..."}
 ```
-Bot প্রতি 15-20 সেকেন্ডে poll করে percentage দেখাবে।
+Percent সময়ের অনুমান নয়: GitHub Actions job-এর আসল step গুলোর মধ্যে
+যেগুলো completed, সেগুলোর weight যোগ করে হিসাব হয় (queue 8, tools 20,
+source 30, resources 42, Java 60, DEX 72, package 80, sign 88, publish 96,
+APK download যাচাই হলে 100)। Bot ৫ সেকেন্ড পরপর poll করে stage-সহ
+percentage edit করে।
 
 ## Download
 ```
@@ -53,5 +58,5 @@ Webhook: `POST /telegram/webhook` (secret_token server-এ derived)।
 Setup/status (admin X-App-Token): `POST /telegram/setup`, `GET /telegram/status`।
 Bot-এ: chat, `/apk`, `/image`, `/pdf`, `/limit` — login ছাড়া, প্রতি user আলাদা
 limit (chat 500, APK 3, ছবি 30, PDF 30; reset বিকেল 3টা) আর আলাদা memory/history।
-APK build percentage message edit হয়ে বাড়ে (cron প্রতি মিনিটে check), তৈরি হলে
-APK file bot-এই আসে।
+APK build percentage আসল GitHub Actions step অনুযায়ী stage-সহ
+৫ সেকেন্ড পরপর message edit হয়ে বাড়ে, তৈরি হলে APK file bot-এই আসে।
