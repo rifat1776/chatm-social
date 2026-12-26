@@ -1026,6 +1026,19 @@ async function apkBuildProgress(env,repo,id,rec){
       out.percent=Math.max(5,weight);
       out.currentStep=failed?failed.name:null;
       out.stage="ব্যর্থ ধাপ: "+(failed?failed.name:"build");
+      // আসল compile error (log থেকে, শুধু master auth-এ status-এ যাবে)
+      try{
+        const lr=await fetch(`https://api.github.com/repos/${repo}/actions/jobs/${job.id}/logs`,
+          {headers:{authorization:"Bearer "+env.GITHUB_TOKEN,
+            accept:"application/vnd.github+json","user-agent":"chatm-server"},
+           redirect:"follow",signal:AbortSignal.timeout(8000)});
+        if(lr.ok){
+          const lt=await lr.text();
+          const errs=lt.split("\n").filter(l=>/error:|Error:|FAILURE/.test(l))
+            .map(l=>l.replace(/^[^ ]+ /,"").slice(0,220)).slice(0,6);
+          if(errs.length) out.errorExcerpt=errs;
+        }
+      }catch{}
       return out;
     }
     if(job.status==="queued"||job.status==="waiting"||job.status==="pending"){
@@ -1309,6 +1322,7 @@ async function handleBotApi(request,env,ctx,url){
       percent:prog.percent,stage:prog.stage,currentStep:prog.currentStep,
       completedSteps:prog.completedSteps,totalSteps:prog.totalSteps,steps:prog.steps,
       runId:prog.runId,runUrl:prog.runUrl,
+      errorExcerpt:auth.master?prog.errorExcerpt:undefined,
       appName:rec?rec.appName:undefined});
   }
   if(path==="/v1/me" && request.method==="GET"){
