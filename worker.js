@@ -132,7 +132,7 @@ export default {
         apkProgress: "github-actions-steps",
         apkProgressPollSeconds: 5,
         apkIsolatedPackage: true,
-        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, telegramUsersCount: true,
+        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, projectInstructionAI: true, telegramUsersCount: true,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
@@ -1329,9 +1329,13 @@ async function handleBotApi(request,env,ctx,url){
       +"lambdas - that is the most common compile failure; double-check every "
       +"variable used inside a click listener is a field or final.";
     const prevCode=auth.admin?String(body.prevCode||"").slice(0,14000):"";
-    const sysFull=prevCode?sys+"\nPROJECT UPDATE: this project already has the app below. "
+    const projectContext=auth.admin?String(body.projectContext||"").slice(0,3000):"";
+    let sysFull=prevCode?sys+"\nPROJECT UPDATE: this project already has the app below. "
       +"Keep its working features, package and design identity; apply the new request "
       +"as an update and return the COMPLETE improved MainActivity.java:\n"+prevCode:sys;
+    if(projectContext) sysFull+="\nPROJECT CONTEXT (this project's own memory/history/builds only; "
+      +"the user instruction applies to THIS project's app, keep existing features "
+      +"unless the user says remove/replace, never mix another project):\n"+projectContext;
     let source="";
     // Fast model first: helium code লিখতে 25s timeout পেরিয়ে যায়।
     const codeAttempts=[];
@@ -1932,6 +1936,97 @@ function tgProjectRetryPrompt(pr){
   if(b) return b.prompt;
   return pr.name+" app বানাও";
 }
+
+// Project-এর নিজের context: history + memory + build record শুধু এই
+// project-এর, অন্য project-এর সঙ্গে মেশে না।
+async function tgProjectContextText(env,userId,proj,text){
+  if(!proj) return "";
+  let history=[];
+  if(env.RATE_LIMIT_KV) history=await env.RATE_LIMIT_KV.get(
+    "tgchat-history:"+userId+":proj:"+proj.id,"json").catch(()=>[])||[];
+  const memory=await loadMemory(env,userId+":proj:"+proj.id,text||"").catch(()=>[]);
+  const builds=(proj.builds||[]).slice(-5).map(b=>
+    "v"+(b.versionName||"?")+" "+(b.status||"")+": "+String(b.prompt||"").slice(0,160));
+  return ["Project: "+proj.name,
+    proj.versionName?"Current version: v"+proj.versionName:"",
+    proj.lastPrompt?"Last instruction: "+proj.lastPrompt:"",
+    proj.lastStatus?"Last build status: "+proj.lastStatus:"",
+    builds.length?"Recent builds:\n"+builds.join("\n"):"",
+    history.length?"Recent project chat:\n"+history.slice(-8).map(h=>
+      (h.role==="model"?"AI: ":"User: ")+String(h.text||"").slice(0,240)).join("\n"):"",
+    memory.length?"Project memory:\n"+memory.map(m=>"- "+m).join("\n"):"",
+  ].filter(Boolean).join("\n").slice(0,3000);
+}
+// Deterministic প্রথম ধাপ: স্পষ্ট build নির্দেশ / স্পষ্ট chat আলাদা করা।
+// অনিশ্চিত হলে AI classifier project context দেখে সিদ্ধান্ত নেবে, যাতে
+// "button ta lal koro", "history thakle valo hoto" ধরনের যেকোনো
+// নির্দেশেই ওই project-এর app-এ কাজ হয়, প্রশ্নে শুধু উত্তর আসে।
+function tgProjectInstructionKind(text){
+  const t=String(text||"").trim().toLowerCase();
+  if(t.length<3) return "chat";
+  if(/^(hi|hello|hey|assalamu|সালাম|হাই|হ্যালো|ধন্যবাদ|thanks|thank you|ok|okay|আচ্ছা|ঠিক আছে)[.!। ]*$/.test(t)) return "chat";
+  // স্পষ্ট নিষেধ: এখন বানিও না / change করো না -> শুধু chat
+  if(/(বানিও না|বানাবেন না|বানাবে না|change (koro|korun) na|করো না|korona|don't|do not|এখন না|ekhon na|শুধু (বলো|জানাও|বুঝিয়ে)|sudhu (bolo|janao))/.test(t)) return "chat";
+  const verb=/(করো|করুন|দাও|দিন|বানাও|বানিয়ে|যোগ|বদলাও|সরাও|ঠিক কর|আপডেট|koro|korun|dao|din|banao|banaw|add|change|fix|remove|update|improve|rename|replace|lagao|লাগাও|chai|চাই|bodlao|বদলাও|paltao|পাল্টাও)/.test(t);
+  const obj=/(button|বাটন|color|colour|রং|কালার|screen|স্ক্রিন|design|ডিজাইন|\bui\b|font|ফন্ট|icon|আইকন|history|হিস্টরি|dark|light|theme|থিম|feature|ফিচার|search|সার্চ|setting|সেটিং|name|নাম|size|সাইজ|বড়|ছোট|boro|chhoto|choto|lal|লাল|nil|নীল|sobuj|সবুজ|kalo|কালো|sada|সাদা|bug|crash|error|সমস্যা|somosya|slow|স্লো|fast|ফাস্ট|menu|মেনু|tab|ট্যাব|page|পেজ|list|লিস্ট|save|সেভ|delete|ডিলিট|edit|এডিট|language|ভাষা|bangla|বাংলা|english|sound|সাউন্ড|notification|নোটিফিকেশন|login|লগইন|profile|প্রোফাইল|app|অ্যাপ|eta|এটা|এতে|এটাতে|এইটা)/.test(t);
+  const fix=/(fix|bug|crash|error|ঠিক করো|ঠিক করুন|thik koro|কাজ করছে না|kaj korche na|কাজ করে না|চলছে না|ভুল হচ্ছে|সমস্যা হচ্ছে)/.test(t);
+  if(fix) return "build";
+  if(verb&&obj) return "build";
+  // রং/আকারের কাঙ্ক্ষিত অবস্থা: "button ta lal", "font boro"
+  if(obj&&/(lal|লাল|nil|নীল|sobuj|সবুজ|kalo|কালো|sada|সাদা|boro|বড়|chhoto|choto|ছোট|dark|light|sundor|সুন্দর|professional|প্রফেশনাল)/.test(t)) return "build";
+  if(/(update|আপডেট|improve|feature|ফিচার).*(koro|করো|dao|দাও|chai|চাই)/.test(t)) return "build";
+  if(/(sundor|সুন্দর|valo|ভালো|professional|প্রফেশনাল|fast|ফাস্ট).*(koro|করো|korun|করুন)/.test(t)) return "build";
+  // স্পষ্ট প্রশ্ন, কাজের নির্দেশ নেই -> chat (পরোক্ষ ইচ্ছা হলে AI দেখবে)
+  if(!/(thakle|থাকলে|hole|হলে|lagche|লাগছে|hoto|হতো|chai|চাই)/.test(t)
+     &&(/^(কেন|কী|কি|কেমন|কীভাবে|কিভাবে|কখন|কোথায়|কার|how|why|what|when|where|which|kemon|keno|kivabe|ki )/.test(t)
+     ||/(\bki\b|কি|kemon|কেমন|keno|কেন|kivabe|কীভাবে)/.test(t))&&!verb) return "chat";
+  return "ask";
+}
+async function tgClassifyProjectInstruction(env,userId,proj,text){
+  const kind=tgProjectInstructionKind(text);
+  if(kind==="build") return {build:true,prompt:text};
+  if(kind==="chat") return {build:false};
+  // অনিশ্চিত: AI project-এর code-এর আগের অবস্থা, history, memory,
+  // build দেখে বুঝবে এটা ওই app-এর জন্য নির্দেশ নাকি সাধারণ কথা।
+  const context=await tgProjectContextText(env,userId,proj,text).catch(()=>"");
+  const ask="You decide for a Telegram app-builder bot. The user is inside ONE app project. "
+    +"Decide if their message is an instruction to create/change/fix/improve THAT project's app "
+    +"(feature, UI, color, button, bug, behaviour, content, language - even indirect like "
+    +"'button ta chhoto lagche', 'history thakle valo hoto', 'lal hole sundor hoto'), "
+    +"or just chat/a question/general topic/image/PDF request. Questions asking how/why/what "
+    +"without asking to change = chat. Asking 'can you add X?' = build.\n"
+    +"PROJECT CONTEXT:\n"+context+"\nUSER MESSAGE: "+text+"\n"
+    +"Reply ONLY JSON: {\"build\":true,\"prompt\":\"clear complete instruction for this same app, preserving every detail\"} "
+    +"or {\"build\":false}";
+  for(const key of rotatedKeys(env).slice(0,3)){
+    try{
+      const up=await callGemini(key,"gemini-3.5-flash-lite",
+        {contents:[{role:"user",parts:[{text:ask}]}],
+         generationConfig:{maxOutputTokens:300,thinkingConfig:{thinkingLevel:"minimal"}}},
+        false,7000);
+      if(!up.ok) continue;
+      const data=await up.json().catch(()=>null);
+      const out=(data?.candidates?.[0]?.content?.parts||[]).map(x=>x.text||"").join("");
+      const m=out.match(/\{[\s\S]*\}/);
+      if(!m) continue;
+      const parsed=JSON.parse(m[0]);
+      if(parsed.build) return {build:true,
+        prompt:String(parsed.prompt||text).slice(0,1200)+"\nUser original instruction: "+text};
+      return {build:false};
+    }catch{}
+  }
+  return {build:false};
+}
+async function tgProjectRecordInstruction(env,userId,proj,text){
+  if(!proj||!env.RATE_LIMIT_KV) return;
+  const key="tgchat-history:"+userId+":proj:"+proj.id;
+  const history=await env.RATE_LIMIT_KV.get(key,"json").catch(()=>[])||[];
+  history.push({role:"user",text:String(text).slice(0,1000)},
+    {role:"model",text:"এই project-এর app-এ কাজ শুরু করছি।"});
+  await env.RATE_LIMIT_KV.put(key,JSON.stringify(history.slice(-16)),
+    {expirationTtl:2592000}).catch(()=>{});
+  saveMemory(env,userId+":proj:"+proj.id,text).catch(()=>{});
+}
 async function tgCreateProject(env,chatId,userId,name){
   const clean=String(name||"").replace(/[^\p{L}\p{N} ]/gu,"").trim().slice(0,40);
   if(clean.length<2){ await tgSend(env,chatId,"Project-এর ঠিক নাম লিখুন।"); return; }
@@ -2015,9 +2110,12 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
       lastStage: "App code বানাচ্ছি" }), { expirationTtl: 3600 }).catch(() => {});
     await tgSetBuilding(env, userId, earlyBuildId);
   }
+  const projectContext = proj
+    ? await tgProjectContextText(env, userId, proj, prompt).catch(() => "") : "";
   const { status, data } = await tgInternalApi(env, origin, "/v1/apk/build",
     "POST", userId, { prompt, appName, userId,
       projectId: proj ? proj.id : undefined,
+      projectContext: projectContext || undefined,
       prevCode: proj && proj.code ? proj.code : undefined,
       buildId: earlyBuildId || undefined,
       longCodegen: Boolean(job && (job.viaQueue || job.attempts)) });
@@ -2391,7 +2489,11 @@ async function tgChat(env, chatId, userId, text, proj) {
   }
   const memory = await loadMemory(env, proj ? userId + ":proj:" + proj.id : userId, text).catch(() => []);
   let system = (proj ? "Active project: " + proj.name +
-    ". This chat belongs only to this project; its app/version/builds are separate.\n" : "") +
+    ". This chat belongs only to this project; its app/version/builds are separate. " +
+    (proj.versionName ? "Current version v" + proj.versionName + ". " : "") +
+    (proj.lastPrompt ? "Last instruction: " + proj.lastPrompt + ". " : "") +
+    "If the user asks a question about this app, answer using this project context; " +
+    "change/fix/feature instructions are built automatically for this same app.\n" : "") +
     "You are @apkinchatbot, Rifat API's Telegram assistant, created by " +
     "Rifat Hossain from Rangpur district, Bangladesh. Reply in the user's own " +
     "language and script (Bengali, Roman Bengali, or English), addressing them " +
@@ -2753,6 +2855,19 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       await tgSend(env, chatId, { apk: "কী app বানাব? লিখুন।",
         image: "কী ছবি বানাব? লিখুন।", pdf: "কী নিয়ে PDF বানাব? লিখুন।" }[intent]);
       return;
+    }
+    if (intent === "chat") {
+      // Project-এর ভেতরে থাকলে যেকোনো নির্দেশ (update/fix/feature/UI)
+      // AI বুঝে ওই project-এর app-এই কাজ করবে; প্রশ্ন হলে শুধু উত্তর।
+      const activeProj = await tgActiveProject(env, userId);
+      if (activeProj) {
+        const cls = await tgClassifyProjectInstruction(env, userId, activeProj, cleanText)
+          .catch(() => ({ build: false }));
+        if (cls.build) {
+          intent = "apk"; prompt = cls.prompt || cleanText;
+          await tgProjectRecordInstruction(env, userId, activeProj, cleanText);
+        }
+      }
     }
     if (intent === "apk") await tgStartApk(env, origin, chatId, userId, prompt, ctx, job);
     else if (intent === "image") await tgImage(env, chatId, userId, prompt);
