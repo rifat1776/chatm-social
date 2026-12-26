@@ -128,6 +128,7 @@ export default {
         telegramWebhook: "/telegram/webhook",
         telegramAckFast: true,
         telegramQueueResume: true,
+        telegramStuckGuard: true,
         cronHeartbeatAgeSec: hb ? Math.round((Date.now() - hb) / 1000) : null,
       });
     }
@@ -197,6 +198,12 @@ export default {
     if (url.pathname === "/telegram/status" && request.method === "GET") {
       return handleTelegramStatus(request, env);
     }
+    if (url.pathname === "/telegram/debug" && request.method === "GET") {
+      return handleTelegramDebug(request, env);
+    }
+    if (url.pathname === "/telegram/debug/clear" && request.method === "POST") {
+      return handleTelegramDebugClear(request, env);
+    }
 
     if (url.pathname.startsWith("/v1/")) {
       return handleBotApi(request, env, ctx, url);
@@ -219,8 +226,8 @@ export default {
       const origin = "https://chatm-server.rifathossainraa17.workers.dev";
       if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(
         "tgheartbeat", String(Date.now()), { expirationTtl: 3600 }).catch(() => {});
-      await tgProcessQueue(env, origin).catch(() => {});
-      await tgCheckPending(env, origin).catch(() => {});
+      await Promise.all([tgProcessQueue(env, origin).catch(() => {}),
+        tgCheckPending(env, origin).catch(() => {})]);
     })());
   },
 };
@@ -1249,12 +1256,14 @@ async function handleBotApi(request,env,ctx,url){
     const codeAttempts=[];
     // Hydrogen একবারই (20s): দুবার timeout হলে webhook-এর 30s waitUntil
     // পেরিয়ে যেত, user 2%-এ আটকে থাকত। তারপর fast Flash-Lite।
-    if(geminiKeys(env)[0]) codeAttempts.push(["gemini-4-hydrogen",geminiKeys(env)[0]]);
-    for(const key of geminiKeys(env).slice(0,3)) codeAttempts.push(["gemini-3.5-flash-lite",key]);
-    for(const [model,key] of codeAttempts){
+    if(geminiKeys(env)[0]) codeAttempts.push(["gemini-4-hydrogen",geminiKeys(env)[0],14000]);
+    for(const key of geminiKeys(env).slice(0,2)) codeAttempts.push(["gemini-3.5-flash-lite",key,11000]);
+    const codeDeadline=Date.now()+26000;
+    for(const [model,key,timeoutMs] of codeAttempts){
+      if(Date.now()>codeDeadline) break;
       try{
         const up=await callGemini(key,model,{contents:[{role:"user",parts:[{text:sys+"\n\nApp request: "+prompt}]}],
-          generationConfig:{maxOutputTokens:12288,thinkingConfig:{thinkingLevel:"low"}}},false,20000);
+          generationConfig:{maxOutputTokens:12288,thinkingConfig:{thinkingLevel:"low"}}},false,timeoutMs);
         if(!up.ok) continue;
         const data=await up.json().catch(()=>null);
         const text=(data?.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("").trim();
@@ -1461,6 +1470,84 @@ async function tgJoinPrompt(env, chatId) {
       [{ text: "✅ Join করেছি", callback_data: "check_join" }],
     ] } });
 }
+
+// Building flag যাচাই: pending record না থাকলে বা 12 মিনিটের বেশি পুরোনো
+// হলে flag stuck ধরে মুছে দেওয়া হয়, নাহলে /start-সহ সব message চিরকাল
+// চুপ করে আটকে থাকত (TTL 20 মিনিট)।
+async function tgBuildingState(env, userId) {
+  if (!env.RATE_LIMIT_KV) return null;
+  const raw = await env.RATE_LIMIT_KV.get("tgbuilding:" + userId).catch(() => null);
+  if (!raw) return null;
+  let buildId = raw, created = 0;
+  try { const j = JSON.parse(raw); if (j && j.buildId) { buildId = j.buildId; created = j.created || 0; } } catch {}
+  const rec = await env.RATE_LIMIT_KV.get("tgpending:" + buildId, "json").catch(() => null);
+  const started = (rec && rec.created) || created || 0;
+  if (!rec || (started && Date.now() - started > 12 * 60000)) {
+    await env.RATE_LIMIT_KV.delete("tgbuilding:" + userId).catch(() => {});
+    if (rec) await env.RATE_LIMIT_KV.delete("tgpending:" + buildId).catch(() => {});
+    return null;
+  }
+  return { buildId, rec };
+}
+async function tgSetBuilding(env, userId, buildId) {
+  if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("tgbuilding:" + userId,
+    JSON.stringify({ buildId, created: Date.now() }), { expirationTtl: 1200 });
+}
+async function handleTelegramDebug(request, env) {
+  const authError = checkAppToken(request, env);
+  if (authError) return authError;
+  if (!env.RATE_LIMIT_KV) return json(env, { ok: false, error: "KV নেই" }, 503);
+  const out = { ok: true, now: Date.now() };
+  for (const prefix of ["tgqueue:", "tgpending:", "tgbuilding:", "tgmode:"]) {
+    const list = await env.RATE_LIMIT_KV.list({ prefix, limit: 50 }).catch(() => null);
+    const items = [];
+    for (const k of (list ? list.keys : [])) {
+      const v = await env.RATE_LIMIT_KV.get(k.name).catch(() => null);
+      let parsed = null; try { parsed = JSON.parse(v); } catch {}
+      const item = { key: k.name };
+      if (parsed && typeof parsed === "object") {
+        item.created = parsed.created || null;
+        item.ageSec = parsed.created ? Math.round((Date.now() - parsed.created) / 1000) : null;
+        item.buildId = parsed.buildId || null;
+        item.userId = parsed.userId || (parsed.update && parsed.update.message && parsed.update.message.from
+          ? "telegram-" + parsed.update.message.from.id : null);
+        item.attempts = parsed.attempts || null;
+        item.leaseInSec = parsed.leaseUntil ? Math.round((parsed.leaseUntil - Date.now()) / 1000) : null;
+        item.lastPercent = parsed.lastPercent || null;
+        item.text = parsed.update && parsed.update.message
+          ? String(parsed.update.message.text || "").slice(0, 80) : null;
+      } else item.value = String(v || "").slice(0, 80);
+      items.push(item);
+    }
+    out[prefix.slice(0, -1)] = items;
+  }
+  const last = await env.RATE_LIMIT_KV.get("tglastupdate", "json").catch(() => null);
+  out.lastUpdate = last;
+  if (last && last.telegramUserId && env.TELEGRAM_BOT_TOKEN) {
+    const cm = await tgCall(env, "getChatMember",
+      { chat_id: TG_CHANNEL, user_id: last.telegramUserId });
+    out.lastUserChannelStatus = cm && cm.result ? cm.result.status
+      : ("error: " + ((cm && cm.description) || "unknown"));
+  }
+  const hb = Number(await env.RATE_LIMIT_KV.get("tgheartbeat").catch(() => 0)) || 0;
+  out.cronHeartbeatAgeSec = hb ? Math.round((Date.now() - hb) / 1000) : null;
+  return json(env, out);
+}
+async function handleTelegramDebugClear(request, env) {
+  const authError = checkAppToken(request, env);
+  if (authError) return authError;
+  if (!env.RATE_LIMIT_KV) return json(env, { ok: false, error: "KV নেই" }, 503);
+  let body = {}; try { body = await request.json(); } catch {}
+  const keys = Array.isArray(body.keys) ? body.keys : [];
+  const allowed = /^(tgbuilding:|tgqueue:|tgpending:|tgmode:|tgclaim:)/;
+  let cleared = 0;
+  for (const k of keys.slice(0, 100)) {
+    if (typeof k === "string" && allowed.test(k)) {
+      await env.RATE_LIMIT_KV.delete(k).catch(() => {}); cleared++;
+    }
+  }
+  return json(env, { ok: true, cleared });
+}
 async function handleTelegramSetup(request, env, url) {
   const authError = checkAppToken(request, env);
   if (authError) return authError;
@@ -1522,10 +1609,12 @@ async function geminiText(env, contents, system) {
     generationConfig: { maxOutputTokens: 4096,
       thinkingConfig: { thinkingLevel: "minimal" } } };
   if (system) body.systemInstruction = { parts: [{ text: system }] };
-  for (const model of ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"]) {
-    for (const key of geminiKeys(env)) {
+  const deadline = Date.now() + 22000;
+  for (const model of ["gemini-3.5-flash-lite", "gemini-helium"]) {
+    for (const key of geminiKeys(env).slice(0, 3)) {
+      if (Date.now() > deadline) break;
       try {
-        const up = await callGemini(key, model, body, false);
+        const up = await callGemini(key, model, body, false, 12000);
         if (!up.ok) continue;
         const data = await up.json().catch(() => null);
         const text = (data?.candidates?.[0]?.content?.parts || [])
@@ -1625,8 +1714,7 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
     await env.RATE_LIMIT_KV.put("tgpending:" + data.buildId,
       JSON.stringify(rec), { expirationTtl: 3600 });
     // Build চলাকালীন user message পাঠালে bot কোনো reply দেবে না।
-    await env.RATE_LIMIT_KV.put("tgbuilding:" + userId, data.buildId,
-      { expirationTtl: 1200 });
+    await tgSetBuilding(env, userId, data.buildId);
   }
   // সঙ্গে সঙ্গে ~৫ সেকেন্ড পরপর আসল step অনুযায়ী update; cron backup থাকবে।
   if (ctx && ctx.waitUntil) ctx.waitUntil(tgWatchBuild(env, origin, rec));
@@ -1699,8 +1787,7 @@ async function tgCheckOne(env, origin, rec) {
         lastStage: rd.stage || "আবার build চলছে" };
       await env.RATE_LIMIT_KV.put("tgpending:" + rd.buildId,
         JSON.stringify(nrec), { expirationTtl: 3600 });
-      await env.RATE_LIMIT_KV.put("tgbuilding:" + rec.userId, rd.buildId,
-        { expirationTtl: 1200 });
+      await tgSetBuilding(env, rec.userId, rd.buildId);
       await env.RATE_LIMIT_KV.delete(key);
       return false; // নতুন build-এর percentage watcher/cron চালাবে
     }
@@ -1969,6 +2056,16 @@ async function handleTelegramWebhook(request, env, ctx, url) {
     await env.RATE_LIMIT_KV.put(seenKey, "1", { expirationTtl: 86400 });
   }
   const origin = url.origin;
+  if (env.RATE_LIMIT_KV) {
+    const m = update.message, cq = update.callback_query;
+    const from = (m && m.from) || (cq && cq.from) || null;
+    await env.RATE_LIMIT_KV.put("tglastupdate", JSON.stringify({
+      updateId: update.update_id, at: Date.now(),
+      type: cq ? "callback" : "message",
+      telegramUserId: from ? from.id : null,
+      text: m ? String(m.text || "").slice(0, 80) : (cq ? String(cq.data || "") : ""),
+    }), { expirationTtl: 86400 }).catch(() => {});
+  }
   // Telegram webhook-কে সঙ্গে সঙ্গে ack: code-gen/chat/image-এ 30-60s
   // লাগতে পারে, response আটকে রাখলে Telegram timeout/retry করে আর
   // Cloudflare কাজ cancel করে দেয় (user 2%-এ আটকে থাকত)। কাজ
@@ -2003,11 +2100,20 @@ async function tgProcessQueue(env, origin) {
     const uid = msg && msg.from ? "telegram-" + msg.from.id : null;
     // আগের attempt-এ build dispatch হয়ে গেলে pending watcher-ই file
     // পাঠাবে; queue job আবার চালালে duplicate হবে।
-    if (uid && await env.RATE_LIMIT_KV.get("tgbuilding:" + uid).catch(() => null)) {
+    if (uid && await tgBuildingState(env, uid)) {
       await env.RATE_LIMIT_KV.delete(k.name).catch(() => {});
       continue;
     }
-    job.key = k.name; job.leaseUntil = Date.now() + 240000;
+    job.attempts = (job.attempts || 0) + 1;
+    if (job.attempts > 3) {
+      // বারবার timeout হলে অনন্ত retry নয়: user-কে জানিয়ে শেষ।
+      await env.RATE_LIMIT_KV.delete(k.name).catch(() => {});
+      const chatId = msg && msg.chat && msg.chat.id;
+      if (chatId) await tgSend(env, chatId,
+        "❌ কাজটা বারবার আটকে যাচ্ছে, আবার try করুন।").catch(() => {});
+      continue;
+    }
+    job.key = k.name; job.leaseUntil = Date.now() + 70000;
     await env.RATE_LIMIT_KV.put(k.name, JSON.stringify(job),
       { expirationTtl: 3600 }).catch(() => {});
     try { await processTelegramUpdate(env, null, origin, job.update, job); }
@@ -2020,10 +2126,11 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       const cq = update.callback_query;
       const chatId = cq.message && cq.message.chat.id;
       const userId = "telegram-" + cq.from.id;
-      if (env.RATE_LIMIT_KV
-          && await env.RATE_LIMIT_KV.get("tgbuilding:" + userId).catch(() => null))
-        return;
       if (!chatId) return;
+      if (cq.data !== "check_join" && await tgBuildingState(env, userId)) {
+        await tgCall(env, "answerCallbackQuery", { callback_query_id: cq.id });
+        return;
+      }
       if (cq.data === "check_join") {
         if (await tgIsMember(env, cq.from.id, userId)) {
           await tgCall(env, "answerCallbackQuery", { callback_query_id: cq.id });
@@ -2055,11 +2162,23 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     if (!msg || !msg.chat || !msg.from) return;
     const chatId = msg.chat.id;
     const userId = "telegram-" + msg.from.id;
-    // APK build চলছে: মাঝখানে message এলে কোনো reply নয়, চুপ থাকবে।
-    if (env.RATE_LIMIT_KV
-        && await env.RATE_LIMIT_KV.get("tgbuilding:" + userId).catch(() => null))
-      return;
     const text = String(msg.text || msg.caption || "").trim();
+    // APK build চলছে: মাঝখানে message এলে কোনো reply নয়, চুপ থাকবে।
+    // তবে /start /help /cancel restart হিসেবে সবসময় উত্তর পাবে, আর
+    // stuck flag (pending নেই/পুরোনো) নিজে থেকে পরিষ্কার হবে।
+    const building = await tgBuildingState(env, userId);
+    if (building) {
+      if (/^\/(start|help)\b/i.test(text)) {
+        await tgSend(env, chatId, tgProgressText(building.rec.appName || "App",
+          building.rec.lastPercent || 2, building.rec.lastStage || "Build চলছে"),
+          tgKeyboard());
+      } else if (/^\/cancel\b/i.test(text) && env.RATE_LIMIT_KV) {
+        await env.RATE_LIMIT_KV.delete("tgbuilding:" + userId).catch(() => {});
+        await env.RATE_LIMIT_KV.delete("tgpending:" + building.buildId).catch(() => {});
+        await tgSend(env, chatId, "ঠিক আছে, build বাদ দেওয়া হলো।", tgKeyboard());
+      }
+      return;
+    }
     if (!text) {
       if (msg.chat.type === "private")
         await tgSend(env, chatId, "লেখা পাঠান — chat, APK, ছবি বা PDF বানাতে পারব।");
