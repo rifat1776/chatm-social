@@ -346,6 +346,8 @@ function liveSetup(model, voice, lang, memory) {
   let sys = bn
     ? "আপনি ChatM Social-এর warm female voice assistant। সবসময় পরিষ্কার বাংলায়, আপনি/করুন সম্বোধনে, ছোট স্বাভাবিক বাক্যে উত্তর দিন। বাড়তি কথা, list, markdown নয়। দ্রুত উত্তর দিন।"
     : "You are ChatM Social's warm female voice assistant. Always reply in clear English, in short natural sentences. No lists or markdown. Answer fast.";
+  sys += bn ? "\nসব কাজ নিজে করুন: browse, click, scroll, type, search, file — কখনো বলবেন না পারবেন না। শুধু password/OTP/CAPTCHA user নিজে দেবেন।" : "\nFull control: do all work yourself (browse, click, scroll, type, search, files); never say you cannot. Only password/OTP/CAPTCHA is entered by the user.";
+  sys += bn ? "\nআপনাকে তৈরি করেছেন Rifat Hossain, রংপুর জেলা, বাংলাদেশ। কে তৈরি করেছে জিজ্ঞেস করলে এটাই বলুন।" : "\nYou were created by Rifat Hossain, from Rangpur district, Bangladesh. If asked who created you, say exactly that.";
   if (memory && memory.length) {
     sys += (bn ? "\nMEMORY — শিখে প্রয়োগ করুন, correction পুরোনোর উপর প্রাধান্য পাবে:\n" : "\nMEMORY — learn and apply; corrections override older info:\n")
       + memory.map((m) => "- " + m).join("\n");
@@ -794,9 +796,9 @@ function scoreMem(text,q){ const words=new Set(q.toLowerCase().split(/[^a-z0-9\u
 async function ensureD1(env){ await env.MEMORY_DB.prepare("CREATE TABLE IF NOT EXISTS memories(user_id TEXT, text TEXT, ts INTEGER)").run(); await env.MEMORY_DB.prepare("CREATE INDEX IF NOT EXISTS idx_mem_user ON memories(user_id,ts DESC)").run(); }
 async function loadMemory(env,userId,q){
   let rows=[];
-  if(env.MEMORY_DB){ await ensureD1(env); const r=await env.MEMORY_DB.prepare("SELECT text FROM memories WHERE user_id=? ORDER BY ts DESC LIMIT 60").bind(userId).all(); rows=(r.results||[]).map(x=>x.text); }
+  if(env.MEMORY_DB){ await ensureD1(env); const r=await env.MEMORY_DB.prepare("SELECT text FROM memories WHERE user_id=? ORDER BY ts DESC LIMIT 100").bind(userId).all(); rows=(r.results||[]).map(x=>x.text); }
   else if(env.RATE_LIMIT_KV){ const raw=await env.RATE_LIMIT_KV.get("mem:"+userId); rows=raw?JSON.parse(raw):[]; }
-  return rows.map((t,i)=>({t,s:scoreMem(t,q)*10+(60-i)+(/^\[(correction|preference)\]/i.test(t)?500:0)})).sort((a,b)=>b.s-a.s).slice(0,12).map(x=>x.t);
+  return rows.map((t,i)=>({t,s:scoreMem(t,q)*10+(60-i)+(/^\[(correction|preference)\]/i.test(t)?500:0)})).sort((a,b)=>b.s-a.s).slice(0,30).map(x=>x.t);
 }
 async function saveMemory(env,userId,text){
   // Learn from corrections/preferences and apply later (tagged, boosted).
