@@ -405,7 +405,8 @@ async function runLiveSession(client, env, keys, voice, lang, userId, memory) {
       let done = false;
       const timer = setTimeout(() => { if (!done) { done = true; resolve(false); } }, 10000);
       const onMsg = (ev) => {
-        let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+        let msg; try { msg = JSON.parse(typeof ev.data === "string" ? ev.data
+          : new TextDecoder().decode(ev.data)); } catch { return; }
         if (msg.setupComplete && !done) { done = true; clearTimeout(timer); resolve(true); }
       };
       const onClose = (ev) => {
@@ -451,8 +452,9 @@ async function runLiveSession(client, env, keys, voice, lang, userId, memory) {
   }
 
   upstream.addEventListener("message", (ev) => {
-    if (closed || typeof ev.data !== "string") return;
-    let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+    if (closed) return;
+    let msg; try { msg = JSON.parse(typeof ev.data === "string" ? ev.data
+      : new TextDecoder().decode(ev.data)); } catch { return; }
     const sc = msg.serverContent || {};
     const inT = sc.inputTranscription || sc.input_transcription;
     if (inT && inT.text) {
