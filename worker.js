@@ -133,11 +133,11 @@ export default {
     if (url.pathname === "/live-token" && request.method === "GET") {
       const authError = checkAppToken(request, env);
       if (authError) return authError;
-      const voice = LIVE_VOICES.includes(url.searchParams.get("voice"))
+      const voice = LIVE_VOICES.has(url.searchParams.get("voice"))
         ? url.searchParams.get("voice") : "Aoede";
       const lang = url.searchParams.get("lang") === "en-US" ? "en-US" : "bn-BD";
       const userId = url.searchParams.get("user") || request.headers.get("x-user-id") || "";
-      const memory = await loadMemory(env, userId, "");
+      const memory = await loadMemory(env, cleanUserId(userId), "").catch(() => []);
       const setup = liveSetup("gemini-4-live", voice, lang, memory).setup;
       let lastErr = "";
       for (const key of geminiKeys(env)) {
