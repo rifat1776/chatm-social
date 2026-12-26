@@ -1,0 +1,61 @@
+name: APK Build
+run-name: apk-build-${{ inputs.build_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      build_id: { required: true, type: string }
+      app_name: { required: true, type: string }
+      source_b64: { required: true, type: string }
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: Compile and sign APK
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          APP_NAME: ${{ inputs.app_name }}
+          SOURCE_B64: ${{ inputs.source_b64 }}
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
+          AJ=$(ls "$SDK"/platforms/*/android.jar | sort -V | tail -1)
+          mkdir -p work/src/com/chatm/generated work/classes work/gen
+          printf '%s' "$SOURCE_B64" | base64 -d > work/src/com/chatm/generated/MainActivity.java
+          cat > work/AndroidManifest.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.chatm.generated">
+            <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
+            <application android:label="$APP_NAME" android:theme="@android:style/Theme.Material.Light">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          "$BT/aapt2" link -o work/base.apk -I "$AJ" --manifest work/AndroidManifest.xml --java work/gen
+          javac -source 17 -target 17 -cp "$AJ" -d work/classes $(find work/src work/gen -name '*.java')
+          "$BT/d8" --lib "$AJ" --output work $(find work/classes -name '*.class')
+          cd work && zip -q base.apk classes.dex && cd ..
+          "$BT/zipalign" -f 4 work/base.apk work/aligned.apk
+          keytool -genkeypair -keystore work/debug.keystore -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=ChatM,O=ChatM,C=BD" >/dev/null 2>&1
+          "$BT/apksigner" sign --ks work/debug.keystore --ks-pass pass:android \
+            --out "apk-$BUILD_ID.apk" work/aligned.apk
+          ls -lh "apk-$BUILD_ID.apk"
+      - name: Publish APK asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ inputs.build_id }}
+        run: |
+          gh release view apk-builds --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create apk-builds --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "APK Builds" --notes "Bot-built APKs"
+          gh release upload apk-builds "apk-$BUILD_ID.apk" --repo "$GITHUB_REPOSITORY" --clobber
