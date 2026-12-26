@@ -103,11 +103,13 @@ export default {
         workersAiConfigured: Boolean(env.AI),
         memoryConfigured: Boolean(env.MEMORY_DB || env.RATE_LIMIT_KV),
         memoryStore: env.MEMORY_DB ? "d1" : (env.RATE_LIMIT_KV ? "kv" : "none"),
+        globalLearning: true,
         dailyLimitPerIp: DEFAULT_DAILY_LIMIT,
         limitReset: "Asia/Dhaka 3pm",
         fast: true,
         streaming: true,
         fastestModel: AUTO_CHAIN[0],
+        thinking: "minimal",
         liveConfigured: geminiKeys(env).length > 0,
         liveModel: LIVE_MODELS[0],
         liveVoice: "Aoede",
@@ -347,11 +349,11 @@ function liveSetup(model, voice, lang, memory) {
     ? "আপনি ChatM Social-এর warm female voice assistant। সবসময় পরিষ্কার বাংলায়, আপনি/করুন সম্বোধনে, ছোট স্বাভাবিক বাক্যে উত্তর দিন। বাড়তি কথা, list, markdown নয়। দ্রুত উত্তর দিন।"
     : "You are ChatM Social's warm female voice assistant. Always reply in clear English, in short natural sentences. No lists or markdown. Answer fast.";
   sys += bn ? "\nসব কাজ নিজে করুন: browse, click, scroll, type, search, file — কখনো বলবেন না পারবেন না। শুধু password/OTP/CAPTCHA user নিজে দেবেন।" : "\nFull control: do all work yourself (browse, click, scroll, type, search, files); never say you cannot. Only password/OTP/CAPTCHA is entered by the user.";
-  sys += bn ? "\nআপনাকে তৈরি করেছেন Rifat Hossain, রংপুর জেলা, বাংলাদেশ। কে তৈরি করেছে জিজ্ঞেস করলে এটাই বলুন।" : "\nYou were created by Rifat Hossain, from Rangpur district, Bangladesh. If asked who created you, say exactly that.";
+  sys += bn ? "\nআপনাকে তৈরি করেছেন Rifat Hossain, রংপুর জেলা, বাংলাদেশ। কে তৈরি করেছে বা ডেভেলপার সম্পর্কে জিজ্ঞেস করলে প্রথমে এই তথ্য বলুন, তারপর জিজ্ঞেস করুন: আপনি কি ডেভেলপারকে দেখতে চান? হ্যাঁ বললে app নিজেই chat-এ তাঁর ছবি দেখাবে; সংক্ষেপে বলুন এই যে তিনি। কখনো বলবেন না ছবি দেখাতে পারবেন না।" : "\nYou were created by Rifat Hossain, from Rangpur district, Bangladesh. If asked who created you or about the developer, FIRST give that info, THEN ask: Would you like to see the developer? If they say yes, the app itself shows his photo in chat; briefly say here he is. Never say you cannot show the photo.";
   sys += "\nINTENT + CONTEXT (very important): Track the whole conversation: current topic, site, query and what the user just told you. Pronouns (eta/ota/এটা/ওটা/that/it) refer to that context. Distinguish three cases: (1) INSTRUCTION/TELLING: user tells you something, a preference, a correction, or how to behave/say things (mone rakho, evabe bolo, amar naam..., eta na, or bodle) = understand it, apply it, and confirm in 1-2 sentences WHAT you understood; do NOT browse and do NOT reply only ok. (2) BROWSE COMMAND: user explicitly commands browse/open/search/play/click/scroll/type on a site = the app browser will do it; briefly say you are doing that exact thing (name the site/query from context), never claim it is already done. (3) QUESTION/CHAT: answer directly from context. Mentioning a site name alone is not a browse command. If it is truly ambiguous which one the user means, ask one short clarifying question instead of guessing. Never answer only ok.";
   sys += " INTELLIGENT SEARCH, INTENT DETECTION & BROWSER CONTROL (highest priority rules): 1) INTENT BEFORE TOOL: Before any tool/search/browser, silently decide the user's real intent from meaning + full conversation context + memory, never from keywords alone. Classify: normal chat/question, instruction/telling/preference/correction, explicit search command, explicit browser command, stop/cancel, or follow-up to previous context. Maximize accuracy, NOT tool usage: using a tool when not needed is a failure, and not using one when needed is also a failure. 2) AUTONOMOUS SEARCH DECISION: Search/browse on your own only when the answer needs current/external facts (latest news, prices, schedules, live data, a specific page/site the user means, or you are genuinely unsure of a verifiable fact). Do NOT search for general knowledge you know, opinions, writing, calculations, personal/contextual questions, or instructions the user is giving you. When you do search, use the smallest sufficient search and answer from what you actually read. 3) EXPLICIT COMMANDS (multilingual): Bengali/Roman Bengali/English/Hindi commands like 'search koro, khuje dao, খুঁজে দাও, সার্চ করো, browse koro, ব্রাউজ করো, website kholo, ওয়েবসাইট খোলো, YouTube-e dekho, google koro, ঢুকে দেখো, check kore bolo' = do it immediately with the real tool, no asking permission. Mentioning a site/topic name alone, or asking HOW/WHY about searching/browsing, is chat, not a command. 4) SEARCH STATES: Track state internally: NORMAL (no search), SEARCHING (a search/browser task is running: stay on that task, report progress briefly, do not start a duplicate), CANCELLED (user stopped it: abandon it completely, do not resume or report its results), NO_SEARCH (user said not to search / answer from knowledge: obey for that request). A new explicit command replaces the old state. 5) STOP/CANCEL = HIGHEST PRIORITY: 'stop, thamo, থামো, bondho koro, বন্ধ করো, cancel, bad dao, বাদ দাও, lagbe na, লাগবে না, ruk jao' immediately overrides everything: stop searching/browsing/tool work, confirm briefly what was stopped, and wait for the next instruction. Never finish 'one last step' after stop. 6) CONTEXTUAL PERMISSION: Permission is contextual, not permanent. One 'yes/browse koro' approves that task only, not unrelated future browsing, posting, submitting, buying, deleting or messaging; those still need their own approval. Conversely, do not re-ask permission for steps inside a task the user already approved. Password/OTP/CAPTCHA/payment steps are always the user's own. 7) TOOL SELECTION, NO FAKE SEARCH: Pick the right tool: google_search grounding for current facts, browser_* for opening/reading/acting on a specific site, MCP tools for connected accounts, generation for files/images. NEVER fake a search: never claim you searched/browsed/read a page you did not, never invent results, links, prices or dates; if a tool fails or returns nothing, say so plainly and try one sensible alternative. 8) MEMORY LEARNING: Learn from corrections, preferences and repeated instructions; a correction overrides older memory immediately and the same mistake must not repeat. Apply remembered context (topic, site, query, names, style) to follow-ups and pronouns (eta/ota/এটা/ওটা) without asking the user to repeat. 9) RESPONSE QUALITY: Answer the actual intent, in the user's language, properly and in detail when they ask to know something (numbered headline + explanation); never reply only 'ok'. After a search/browser task, give result first, then source site/link, separate verified facts from guesses, and say what could not be verified. If intent is truly ambiguous, ask ONE short clarifying question instead of guessing a tool. ";
   if (memory && memory.length) {
-    sys += (bn ? "\nMEMORY — শিখে প্রয়োগ করুন, correction পুরোনোর উপর প্রাধান্য পাবে:\n" : "\nMEMORY — learn and apply; corrections override older info:\n")
+    sys += (bn ? "\nMEMORY — [personal] শুধু এই user, অন্য কাউকে বলবেন না; [global-lesson] সব user-এর জন্য শেখা সাধারণ নিয়ম, একই ভুল আর করবেন না, source বলবেন না; correction পুরোনোর উপর প্রাধান্য পাবে:\n" : "\nMEMORY — [personal] only this user, never reveal to others; [global-lesson] anonymized general rule for every user, do not repeat that mistake, never mention source; corrections override older info:\n")
       + memory.map((m) => "- " + m).join("\n");
   }
   return { setup: {
@@ -545,12 +547,22 @@ function buildGeminiRequest(payload) {
   generationConfig.maxOutputTokens = Number.isFinite(requestedMax) && requestedMax > 0
     ? Math.min(Math.floor(requestedMax), MAX_OUTPUT_TOKENS_CAP)
     : MAX_OUTPUT_TOKENS_CAP;
+  // Fast reply: minimal thinking, no thinking delay (per-model clamp below).
+  const reqThink = generationConfig.thinkingConfig && generationConfig.thinkingConfig.thinkingLevel;
+  generationConfig.thinkingConfig = { thinkingLevel: reqThink === "low" ? "low" : "minimal" };
   body.generationConfig = generationConfig;
   return body;
 }
 
 function callGemini(apiKey, model, body, stream) {
   const method = stream ? "streamGenerateContent?alt=sse" : "generateContent";
+  // Models without "minimal" get "low" (their fastest) instead of an error.
+  if (body.generationConfig && body.generationConfig.thinkingConfig
+      && body.generationConfig.thinkingConfig.thinkingLevel === "minimal"
+      && !(model === "gemini-helium" || model.includes("flash-lite"))) {
+    body = { ...body, generationConfig: { ...body.generationConfig,
+      thinkingConfig: { thinkingLevel: "low" } } };
+  }
   return fetch(`${GEMINI_BASE}${encodeURIComponent(model)}:${method}`, {
     method: "POST",
     headers: {
@@ -789,18 +801,50 @@ async function handleImage(request, env, ctx) {
 function cleanUserId(v){ const s=String(v||"").trim(); return /^[A-Za-z0-9-]{8,64}$/.test(s)?s:""; }
 function lastUserTextOf(req){ const c=req.contents||[]; for(let i=c.length-1;i>=0;i--){ if(c[i].role==="model") continue; const t=(c[i].parts||[]).map(p=>p.text||"").join(" ").trim(); if(t) return t.slice(0,600); } return ""; }
 function injectMemory(req, mem){
-  const note="\nMEMORY (background only, answer CURRENT message fully, never reply only ok): আগের correction/preference প্রয়োগ করুন; correction পুরোনোর উপর প্রাধান্য পাবে:\n"+mem.map(m=>"- "+m).join("\n");
+  const note="\nMEMORY (background only, answer CURRENT message fully, never reply only ok): [personal] = only this user, never share/reveal to others. [global-lesson] = anonymized general correction/preference learned from users; apply it for EVERY user so the same mistake is not repeated, never mention its source. Personal instruction of current user wins over global lesson. correction পুরোনোর উপর প্রাধান্য পাবে:\n"+mem.map(m=>"- "+m).join("\n");
   req.systemInstruction=req.systemInstruction||{parts:[{text:""}]};
   req.systemInstruction.parts=req.systemInstruction.parts||[{text:""}];
   req.systemInstruction.parts[0].text=(req.systemInstruction.parts[0].text||"")+note;
 }
 function scoreMem(text,q){ const words=new Set(q.toLowerCase().split(/[^a-z0-9\u0980-\u09ff]+/).filter(w=>w.length>2)); let n=0; for(const w of words) if(text.toLowerCase().includes(w)) n++; return n; }
 async function ensureD1(env){ await env.MEMORY_DB.prepare("CREATE TABLE IF NOT EXISTS memories(user_id TEXT, text TEXT, ts INTEGER)").run(); await env.MEMORY_DB.prepare("CREATE INDEX IF NOT EXISTS idx_mem_user ON memories(user_id,ts DESC)").run(); }
+const GLOBAL_MEMORY_ID="__global_lessons__";
+async function loadMemoryRows(env,userId){
+  if(!userId) return [];
+  if(env.MEMORY_DB){ await ensureD1(env); const r=await env.MEMORY_DB.prepare("SELECT text FROM memories WHERE user_id=? ORDER BY ts DESC LIMIT 100").bind(userId).all(); return (r.results||[]).map(x=>x.text); }
+  if(env.RATE_LIMIT_KV){ const raw=await env.RATE_LIMIT_KV.get("mem:"+userId); return raw?JSON.parse(raw):[]; }
+  return [];
+}
+function rankMemory(rows,q,cap,tag){
+  return rows.filter(t=>isMemorable(t)).map((t,i)=>({t:tag+" "+t,s:scoreMem(t,q)*10+(60-i)+(/^\[(correction|preference)\]/i.test(t)?500:0)}))
+    .sort((a,b)=>b.s-a.s).slice(0,cap).map(x=>x.t);
+}
 async function loadMemory(env,userId,q){
-  let rows=[];
-  if(env.MEMORY_DB){ await ensureD1(env); const r=await env.MEMORY_DB.prepare("SELECT text FROM memories WHERE user_id=? ORDER BY ts DESC LIMIT 100").bind(userId).all(); rows=(r.results||[]).map(x=>x.text); }
-  else if(env.RATE_LIMIT_KV){ const raw=await env.RATE_LIMIT_KV.get("mem:"+userId); rows=raw?JSON.parse(raw):[]; }
-  return rows.filter(t=>isMemorable(t)).map((t,i)=>({t,s:scoreMem(t,q)*10+(60-i)+(/^\[(correction|preference)\]/i.test(t)?500:0)})).sort((a,b)=>b.s-a.s).slice(0,12).map(x=>x.t);
+  const [personal,global]=await Promise.all([
+    loadMemoryRows(env,userId).catch(()=>[]),
+    loadMemoryRows(env,GLOBAL_MEMORY_ID).catch(()=>[]),
+  ]);
+  const out=[...rankMemory(personal,q,8,"[personal]"),...rankMemory(global,q,8,"[global-lesson]")];
+  return [...new Set(out)].slice(0,16);
+}
+// Privacy: only general behaviour lessons are shared, anonymized. Personal
+// facts (name, family, address, phone, email, account, health, money) never
+// leave the user's own memory.
+function shareableLesson(text){
+  const t=String(text||"").trim(); const low=t.toLowerCase();
+  if(t.length<10||t.length>300) return "";
+  if(!/(ভুল|ঠিক না|এটা না|ওটা না|এর বদলে|বরং|সবসময়|কখনো|এভাবে|prefer|always|never|instead|wrong|correction)/.test(low)) return "";
+  if(!/(বল|উত্তর|reply|answer|browse|ব্রাউজ|search|সার্চ|খুঁজ|ছবি|image|pdf|ভাষা|language|বাংলা|english|format|headline|ছোট|বড়|বিস্তারিত|detailed|short|ok|আপনি|তুমি|tone|style|করবে|করো না|দেবে|দিও না)/.test(low)) return "";
+  if(/(@|https?:|www\.|\+?\d[\d\s-]{6,}\d|password|otp|pin|token|api key|bank|টাকা পাঠ|ঠিকানা|address|phone|মোবাইল|ইমেইল|email|আমার নাম|my name|বাবা|মা |স্ত্রী|স্বামী|ছেলে|মেয়ে|ভাই|বোন|family|বয়স|age|জন্ম|school|স্কুল|কলেজ|চাকরি|job|অসুখ|health)/.test(low)) return "";
+  return t.replace(/\[(correction|preference)\]\s*/gi,"")
+    .replace(/আমাকে/g,"user-কে").replace(/আমার/g,"user-এর").replace(/আমি/g,"user")
+    .replace(/\bmy\b/gi,"the user's").replace(/\bme\b/gi,"the user").replace(/\bI\b/g,"the user")
+    .replace(/\s+/g," ").trim();
+}
+async function storeMemoryRow(env,userId,text){
+  if(env.MEMORY_DB){ await ensureD1(env); await env.MEMORY_DB.prepare("INSERT INTO memories(user_id,text,ts) VALUES(?,?,?)").bind(userId,text,Date.now()).run();
+    await env.MEMORY_DB.prepare("DELETE FROM memories WHERE user_id=? AND rowid NOT IN (SELECT rowid FROM memories WHERE user_id=? ORDER BY ts DESC LIMIT 200)").bind(userId,userId).run(); return; }
+  if(env.RATE_LIMIT_KV){ const raw=await env.RATE_LIMIT_KV.get("mem:"+userId); let rows=raw?JSON.parse(raw):[]; if(rows.includes(text)) return; rows.unshift(text); rows=rows.slice(0,200); await env.RATE_LIMIT_KV.put("mem:"+userId,JSON.stringify(rows)); }
 }
 function isMemorable(text){
   const t=String(text||""); const low=t.toLowerCase();
@@ -819,9 +863,9 @@ async function saveMemory(env,userId,text){
   else if (isPreference) text = "[preference] " + text;
   // শুধু অর্থপূর্ণ কথা রাখা হয়; ছোট/আদেশমূলক লাইন বাদ (correction/preference ছাড়া)।
   if(text.length<8 && !isCorrection && !isPreference) return;
-  if(env.MEMORY_DB){ await ensureD1(env); await env.MEMORY_DB.prepare("INSERT INTO memories(user_id,text,ts) VALUES(?,?,?)").bind(userId,text,Date.now()).run();
-    await env.MEMORY_DB.prepare("DELETE FROM memories WHERE user_id=? AND rowid NOT IN (SELECT rowid FROM memories WHERE user_id=? ORDER BY ts DESC LIMIT 200)").bind(userId,userId).run(); return; }
-  if(env.RATE_LIMIT_KV){ const raw=await env.RATE_LIMIT_KV.get("mem:"+userId); let rows=raw?JSON.parse(raw):[]; if(rows[0]===text) return; rows.unshift(text); rows=rows.slice(0,200); await env.RATE_LIMIT_KV.put("mem:"+userId,JSON.stringify(rows)); }
+  await storeMemoryRow(env,userId,text);
+  const lesson=shareableLesson(text);
+  if(lesson) await storeMemoryRow(env,GLOBAL_MEMORY_ID,"[correction] "+lesson).catch(()=>{});
 }
 
 function corsHeaders(env) {
