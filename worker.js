@@ -9,6 +9,7 @@
  *   GET  /models  -> অনুমোদিত model list (X-App-Token লাগবে)
  *   POST /chat    -> Gemini proxy; Gemini fail হলে Cloudflare Workers AI fallback
  *   POST /image   -> Cloudflare Workers AI FLUX image (prompt -> image bytes)
+ *   WS   /live    -> Gemini Live voice proxy (binary PCM in/out, text JSON transcripts)
  *
  * POST /chat body (app-এর বর্তমান GeminiClient-এর সঙ্গে মিলিয়ে):
  * {
@@ -40,6 +41,9 @@ const CF_CHAT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 const GEMINI_IMAGE_MODEL = "gemini-nano-banana-3";
 const CLOUDFLARE_MODEL_ID = "cloudflare"; // app model picker-এর id
+const LIVE_MODELS = ["gemini-3.1-flash-live-preview", "gemini-live-2.5-flash-native-audio", "gemini-3.8-live", "gemini-4-live"];
+const LIVE_VOICES = new Set(["Aoede","Kore","Leda","Sulafat","Zephyr","Puck","Charon","Fenrir","Orus"]);
+const LIVE_WS = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 // ChatM Social-এর Auto router-এর সঙ্গে হুবহু একই chain (GeminiClient.AUTO_CHAIN)
 const AUTO_CHAIN = [
@@ -104,6 +108,9 @@ export default {
         fast: true,
         streaming: true,
         fastestModel: AUTO_CHAIN[0],
+        liveConfigured: geminiKeys(env).length > 0,
+        liveModel: LIVE_MODELS[0],
+        liveVoice: "Aoede",
       });
     }
 
@@ -117,6 +124,10 @@ export default {
         cloudflare: { chatModel: CF_CHAT_MODEL, imageModel: CF_IMAGE_MODEL,
           configured: Boolean(env.AI) },
       });
+    }
+
+    if (url.pathname === "/live") {
+      return handleLive(request, env, ctx);
     }
 
     if (url.pathname === "/image") {
@@ -265,6 +276,207 @@ async function handleChat(request, env, ctx) {
     attempts: errors,
   }, 503);
 }
+
+// ---- Gemini Live voice proxy ----
+// App -> Worker: binary PCM16 16kHz mic frames; text {"type":"end"} to stop.
+// Worker -> App: binary PCM16 24kHz model audio; text JSON
+//   {type:"ready"|"input"|"output"|"turnComplete"|"interrupted"|"error", ...}
+// Gemini key কখনো app-এ যায় না; setup Worker-ই পাঠায়।
+async function handleLive(request, env, ctx) {
+  if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
+    return json(env, { ok: false, error: "WebSocket লাগবে" }, 426);
+  }
+  const authError = checkAppToken(request, env);
+  if (authError) return authError;
+  const keys = geminiKeys(env);
+  if (!keys.length) return json(env, { ok: false, error: "Server-এ GEMINI_API_KEY বসানো হয়নি" }, 500);
+  const limit = await consumeDailyQuota(request, env, "chat", undefined, ctx);
+  if (!limit.allowed) return json(env, { ok: false, error: "আজকের limit শেষ, বিকেল 3টার পর আবার try করুন" }, 429);
+
+  const url = new URL(request.url);
+  const voiceIn = url.searchParams.get("voice") || "Aoede";
+  const voice = LIVE_VOICES.has(voiceIn) ? voiceIn : "Aoede";
+  const lang = url.searchParams.get("lang") === "en-US" ? "en-US" : "bn-BD";
+  const userId = cleanUserId(url.searchParams.get("user") || request.headers.get("x-user-id"));
+  let memory = [];
+  if (userId) memory = await loadMemory(env, userId, "").catch(() => []);
+
+  const pair = new WebSocketPair();
+  const client = pair[0], server = pair[1];
+  server.accept();
+  ctx.waitUntil(runLiveSession(server, env, keys, voice, lang, userId, memory));
+  return new Response(null, { status: 101, webSocket: client });
+}
+
+function liveSetup(model, voice, lang, memory) {
+  const bn = lang === "bn-BD";
+  let sys = bn
+    ? "আপনি ChatM Social-এর warm female voice assistant। সবসময় পরিষ্কার বাংলায়, আপনি/করুন সম্বোধনে, ছোট স্বাভাবিক বাক্যে উত্তর দিন। বাড়তি কথা, list, markdown নয়। দ্রুত উত্তর দিন।"
+    : "You are ChatM Social's warm female voice assistant. Always reply in clear English, in short natural sentences. No lists or markdown. Answer fast.";
+  if (memory && memory.length) {
+    sys += (bn ? "\nMEMORY (প্রাসঙ্গিক হলেই ব্যবহার করুন):\n" : "\nMEMORY (use only if relevant):\n")
+      + memory.map((m) => "- " + m).join("\n");
+  }
+  return { setup: {
+    model: "models/" + model,
+    generationConfig: {
+      responseModalities: ["AUDIO"],
+      temperature: 0.8,
+      speechConfig: {
+        voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } },
+        languageCode: lang,
+      },
+    },
+    systemInstruction: { parts: [{ text: sys }] },
+    inputAudioTranscription: {},
+    outputAudioTranscription: {},
+    realtimeInputConfig: {
+      activityHandling: "START_OF_ACTIVITY_INTERRUPTS",
+      automaticActivityDetection: {
+        disabled: false,
+        startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
+        endOfSpeechSensitivity: "END_SENSITIVITY_HIGH",
+        prefixPaddingMs: 20,
+        silenceDurationMs: 500,
+      },
+    },
+  }};
+}
+
+function b64encode(bytes) {
+  let bin = "";
+  const CH = 0x8000;
+  for (let i = 0; i < bytes.length; i += CH) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+  }
+  return btoa(bin);
+}
+function b64decode(str) {
+  const bin = atob(str);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function runLiveSession(client, env, keys, voice, lang, userId, memory) {
+  let upstream = null, ready = false, closed = false;
+  const pendingAudio = []; // mic frames before setupComplete (capped)
+  let inputText = "";
+  const sendJson = (obj) => { try { client.send(JSON.stringify(obj)); } catch {} };
+  const closeAll = () => {
+    if (closed) return; closed = true;
+    try { if (upstream) upstream.close(1000, "bye"); } catch {}
+    try { client.close(1000, "bye"); } catch {}
+  };
+  const maxTimer = setTimeout(closeAll, 10 * 60 * 1000); // 10 min/session
+
+  client.addEventListener("message", (ev) => {
+    if (closed) return;
+    if (typeof ev.data === "string") {
+      try { const m = JSON.parse(ev.data); if (m.type === "end") closeAll(); } catch {}
+      return;
+    }
+    const bytes = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : null;
+    if (!bytes || !bytes.length || bytes.length > 65536) return;
+    if (!ready || !upstream) {
+      if (pendingAudio.length < 120) pendingAudio.push(bytes); // ~12s max
+      return;
+    }
+    try {
+      upstream.send(JSON.stringify({ realtimeInput: { audio: {
+        mimeType: "audio/pcm;rate=16000", data: b64encode(bytes) } } }));
+    } catch {}
+  });
+  client.addEventListener("close", () => { clearTimeout(maxTimer); closeAll(); });
+  client.addEventListener("error", () => { clearTimeout(maxTimer); closeAll(); });
+
+  // Try models x keys until setupComplete.
+  outer:
+  for (const model of LIVE_MODELS) {
+    for (const key of keys) {
+      if (closed) break outer;
+      let ws = null;
+      try {
+        const resp = await fetch(LIVE_WS, { headers: {
+          Upgrade: "websocket", "x-goog-api-key": key } });
+        ws = resp.webSocket;
+        if (!ws) continue;
+        ws.accept();
+      } catch { continue; }
+      const ok = await new Promise((resolve) => {
+        let done = false;
+        const timer = setTimeout(() => { if (!done) { done = true; resolve(false); } }, 8000);
+        const onMsg = (ev) => {
+          let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+          if (msg.setupComplete) {
+            if (!done) { done = true; clearTimeout(timer); resolve(true); }
+          }
+        };
+        const onClose = () => { if (!done) { done = true; clearTimeout(timer); resolve(false); } };
+        ws.addEventListener("message", onMsg);
+        ws.addEventListener("close", onClose);
+        ws.addEventListener("error", onClose);
+        try { ws.send(JSON.stringify(liveSetup(model, voice, lang, memory))); }
+        catch { onClose(); }
+        ws._setupCleanup = () => {
+          ws.removeEventListener("message", onMsg);
+          ws.removeEventListener("close", onClose);
+          ws.removeEventListener("error", onClose);
+        };
+      });
+      if (!ok) { try { ws.close(); } catch {} continue; }
+      if (ws._setupCleanup) ws._setupCleanup();
+      upstream = ws; ready = true;
+      sendJson({ type: "ready", model, voice, lang });
+      // flush queued mic audio
+      for (const bytes of pendingAudio.splice(0)) {
+        try { upstream.send(JSON.stringify({ realtimeInput: { audio: {
+          mimeType: "audio/pcm;rate=16000", data: b64encode(bytes) } } })); } catch {}
+      }
+      break outer;
+    }
+  }
+  if (!upstream) {
+    sendJson({ type: "error", error: "Live voice connect হয়নি" });
+    clearTimeout(maxTimer); closeAll(); return;
+  }
+
+  upstream.addEventListener("message", (ev) => {
+    if (closed || typeof ev.data !== "string") return;
+    let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+    const sc = msg.serverContent || {};
+    const inT = sc.inputTranscription || sc.input_transcription;
+    if (inT && inT.text) {
+      inputText += inT.text;
+      sendJson({ type: "input", text: inT.text, finished: Boolean(inT.finished) });
+    }
+    const outT = sc.outputTranscription || sc.output_transcription;
+    if (outT && outT.text) {
+      sendJson({ type: "output", text: outT.text, finished: Boolean(outT.finished) });
+    }
+    const parts = sc.modelTurn?.parts || [];
+    for (const part of parts) {
+      const inline = part.inlineData || part.inline_data;
+      if (inline && inline.data) {
+        try { client.send(b64decode(inline.data)); } catch {}
+      } else if (part.text) {
+        sendJson({ type: "output", text: part.text, finished: false });
+      }
+    }
+    if (sc.interrupted) sendJson({ type: "interrupted" });
+    if (sc.turnComplete || sc.generationComplete) {
+      sendJson({ type: "turnComplete" });
+      if (userId && inputText.trim().length >= 8) {
+        const t = inputText.trim(); inputText = "";
+        saveMemory(env, userId, t).catch(() => {});
+      } else inputText = "";
+    }
+    if (msg.goAway) sendJson({ type: "error", error: "Live session শেষ হচ্ছে" });
+  });
+  upstream.addEventListener("close", () => { clearTimeout(maxTimer); closeAll(); });
+  upstream.addEventListener("error", () => { clearTimeout(maxTimer); closeAll(); });
+}
+
 
 function buildGeminiRequest(payload) {
   const source = payload.request && typeof payload.request === "object"
