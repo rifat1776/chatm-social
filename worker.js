@@ -1034,8 +1034,13 @@ async function apkBuildProgress(env,repo,id,rec){
            redirect:"follow",signal:AbortSignal.timeout(8000)});
         if(lr.ok){
           const lt=await lr.text();
-          const errs=lt.split("\n").filter(l=>/error:|Error:|FAILURE/.test(l))
-            .map(l=>l.replace(/^[^ ]+ /,"").slice(0,220)).slice(0,6);
+          const lines=lt.split("\n"); const errs=[];
+          for(let i=0;i<lines.length&&errs.length<12;i++){
+            if(/error:/.test(lines[i])){
+              for(let j=i;j<Math.min(i+3,lines.length);j++)
+                errs.push(lines[j].replace(/^[^ ]+ /,"").trim().slice(0,220));
+            }
+          }
           if(errs.length) out.errorExcerpt=errs;
         }
       }catch{}
@@ -1158,7 +1163,8 @@ async function handleBotApi(request,env,ctx,url){
     // per-user + global daily limit (reset Asia/Dhaka 3pm, like chat)
     const day=dhakaDateKey(new Date());
     let apkUk=null,apkGk=null,apkUsed=0,apkGused=0;
-    if(env.RATE_LIMIT_KV){
+    const freeRetry=Boolean(body.freeRetry&&auth.admin);
+    if(env.RATE_LIMIT_KV&&!freeRetry){
       apkUk=`apk:${day}:${auth.userId}`; apkGk=`apk:${day}:__global__`;
       apkUsed=Number(await env.RATE_LIMIT_KV.get(apkUk))||0;
       apkGused=Number(await env.RATE_LIMIT_KV.get(apkGk))||0;
@@ -1593,6 +1599,7 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
   }
   const messageId = sent && sent.result ? sent.result.message_id : null;
   const rec = { buildId: data.buildId, chatId, messageId, userId, appName,
+    prompt: String(prompt || "").slice(0, 500),
     created: Date.now(), lastPercent: data.percent || 8,
     lastStage: data.stage || "GitHub queue-তে পাঠানো হয়েছে" };
   if (messageId) await tgCall(env, "editMessageText", {
@@ -1650,6 +1657,38 @@ async function tgCheckOne(env, origin, rec) {
       return true;
     }
     return false; // claim মেয়াদ শেষ হলে cron আবার try করবে
+  }
+  if (data.status === "failed" && !rec.retried && rec.prompt
+      && data.errorExcerpt && data.errorExcerpt.length) {
+    // Compile fail: আসল error দেখে code ঠিক করে একবার নিজে আবার বানাও,
+    // user-এর limit কাটবে না। Progress message-এই percentage চলবে।
+    if (!(await tgClaimTerminal(env, rec.buildId))) return false;
+    if (rec.messageId) await tgCall(env, "editMessageText", {
+      chat_id: rec.chatId, message_id: rec.messageId,
+      text: tgProgressText(rec.appName, data.percent || 42,
+        "Code-এ ভুল পেয়েছি, ঠিক করে আবার বানাচ্ছি") });
+    const retryPrompt = rec.prompt + "\n\nIMPORTANT: previous generated code "
+      + "FAILED to compile with: " + data.errorExcerpt.join(" | ")
+      + ". Write the complete app again avoiding that error; use only "
+      + "certain android.*/java.* APIs with correct imports.";
+    if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(key,
+      JSON.stringify({ ...rec, retried: true }), { expirationTtl: 3600 })
+      .catch(() => {});
+    const { data: rd } = await tgInternalApi(env, origin, "/v1/apk/build",
+      "POST", rec.userId, { prompt: retryPrompt, appName: rec.appName,
+        userId: rec.userId, buildId: rec.buildId + "r", freeRetry: true });
+    if (rd && rd.ok && env.RATE_LIMIT_KV) {
+      const nrec = { ...rec, buildId: rd.buildId, retried: true,
+        created: Date.now(), lastPercent: rd.percent || 8,
+        lastStage: rd.stage || "আবার build চলছে" };
+      await env.RATE_LIMIT_KV.put("tgpending:" + rd.buildId,
+        JSON.stringify(nrec), { expirationTtl: 3600 });
+      await env.RATE_LIMIT_KV.put("tgbuilding:" + rec.userId, rd.buildId,
+        { expirationTtl: 1200 });
+      await env.RATE_LIMIT_KV.delete(key);
+      return false; // নতুন build-এর percentage watcher/cron চালাবে
+    }
+    // retry শুরু না হলে নিচের fail message-ই যাবে
   }
   if (data.status === "failed" || ageMin > 15) {
     if (!(await tgClaimTerminal(env, rec.buildId))) return false;
