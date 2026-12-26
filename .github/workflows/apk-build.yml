@@ -11,21 +11,27 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 6
     steps:
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
-      - name: Compile and sign APK
-        env:
-          BUILD_ID: ${{ inputs.build_id }}
-          APP_NAME: ${{ inputs.app_name }}
-          SOURCE_B64: ${{ inputs.source_b64 }}
+      # Runner-এ Java/Android SDK আগেই থাকে; setup-java download বাদ দিয়ে
+      # build দ্রুত করা হয়েছে। প্রতিটা step আলাদা, যাতে bot GitHub Actions-এর
+      # আসল step দেখে real-time percentage দেখাতে পারে।
+      - name: Prepare build tools
         run: |
           set -euo pipefail
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
           AJ=$(ls "$SDK"/platforms/*/android.jar | sort -V | tail -1)
+          echo "BT=$BT" >> "$GITHUB_ENV"
+          echo "AJ=$AJ" >> "$GITHUB_ENV"
           mkdir -p work/src/com/chatm/generated work/classes work/gen
+          java -version 2>&1 | head -1
+      - name: Write app source and manifest
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          SOURCE_B64: ${{ inputs.source_b64 }}
+        run: |
+          set -euo pipefail
           printf '%s' "$SOURCE_B64" | base64 -d > work/src/com/chatm/generated/MainActivity.java
           cat > work/AndroidManifest.xml <<EOF
           <?xml version="1.0" encoding="utf-8"?>
@@ -39,11 +45,28 @@ jobs:
             </application>
           </manifest>
           EOF
+      - name: Compile resources
+        run: |
+          set -euo pipefail
           "$BT/aapt2" link -o work/base.apk -I "$AJ" --manifest work/AndroidManifest.xml --java work/gen
+      - name: Compile Java code
+        run: |
+          set -euo pipefail
           javac -source 17 -target 17 -cp "$AJ" -d work/classes $(find work/src work/gen -name '*.java')
+      - name: Create DEX
+        run: |
+          set -euo pipefail
           "$BT/d8" --lib "$AJ" --output work $(find work/classes -name '*.class')
+      - name: Package and align APK
+        run: |
+          set -euo pipefail
           cd work && zip -q base.apk classes.dex && cd ..
           "$BT/zipalign" -f 4 work/base.apk work/aligned.apk
+      - name: Sign APK
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+        run: |
+          set -euo pipefail
           keytool -genkeypair -keystore work/debug.keystore -storepass android -keypass android \
             -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=ChatM,O=ChatM,C=BD" >/dev/null 2>&1
@@ -55,7 +78,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_ID: ${{ inputs.build_id }}
         run: |
-          gh release view apk-builds --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+          set -euo pipefail
+          gh release upload apk-builds "apk-$BUILD_ID.apk" --repo "$GITHUB_REPOSITORY" --clobber || {
             gh release create apk-builds --repo "$GITHUB_REPOSITORY" --prerelease \
               --title "APK Builds" --notes "Bot-built APKs"
-          gh release upload apk-builds "apk-$BUILD_ID.apk" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload apk-builds "apk-$BUILD_ID.apk" --repo "$GITHUB_REPOSITORY" --clobber
+          }
