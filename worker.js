@@ -130,6 +130,40 @@ export default {
       return handleLive(request, env, ctx);
     }
 
+    if (url.pathname === "/live-token" && request.method === "GET") {
+      const authError = checkAppToken(request, env);
+      if (authError) return authError;
+      const voice = LIVE_VOICES.includes(url.searchParams.get("voice"))
+        ? url.searchParams.get("voice") : "Aoede";
+      const lang = url.searchParams.get("lang") === "en-US" ? "en-US" : "bn-BD";
+      const userId = url.searchParams.get("user") || request.headers.get("x-user-id") || "";
+      const memory = await loadMemory(env, userId, "");
+      const setup = liveSetup("gemini-4-live", voice, lang, memory).setup;
+      let lastErr = "";
+      for (const key of geminiKeys(env)) {
+        try {
+          const now = Date.now();
+          const resp = await fetch(
+            "https://generativelanguage.googleapis.com/v1beta/auth_tokens",
+            { method: "POST",
+              headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+              body: JSON.stringify({
+                uses: 1,
+                expireTime: new Date(now + 30 * 60000).toISOString(),
+                newSessionExpireTime: new Date(now + 2 * 60000).toISOString(),
+                liveConnectConstraints: { bidiGenerateContentSetup: setup },
+              }) });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data.name) {
+            return json(env, { ok: true, token: data.name,
+              model: "gemini-4-live", voice, lang, setup });
+          }
+          lastErr = (data.error && data.error.message) || ("HTTP " + resp.status);
+        } catch (e) { lastErr = String(e && e.message || e); }
+      }
+      return json(env, { ok: false, error: lastErr || "token হয়নি" }, 502);
+    }
+
     if (url.pathname === "/image") {
       if (request.method !== "POST") {
         return json(env, { ok: false, error: "POST ব্যবহার করো" }, 405);
