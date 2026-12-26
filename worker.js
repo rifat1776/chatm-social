@@ -41,7 +41,7 @@ const CF_CHAT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 const GEMINI_IMAGE_MODEL = "gemini-nano-banana-3";
 const CLOUDFLARE_MODEL_ID = "cloudflare"; // app model picker-এর id
-const LIVE_MODELS = ["gemini-3.1-flash-live-preview", "gemini-live-2.5-flash-native-audio", "gemini-3.8-live", "gemini-4-live"];
+const LIVE_MODELS = ["gemini-live-1", "gemini-4-live", "gemini-3.8-live", "gemini-live-duplex-1", "gemini-live-2.5-flash-native-audio"];
 const LIVE_VOICES = new Set(["Aoede","Kore","Leda","Sulafat","Zephyr","Puck","Charon","Fenrir","Orus"]);
 const LIVE_WS = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
@@ -395,7 +395,7 @@ async function runLiveSession(client, env, keys, voice, lang, userId, memory) {
   const tryOne = async (model, key) => {
     let ws = null;
     try {
-      const resp = await fetch(LIVE_WS, { headers: {
+      const resp = await fetch(LIVE_WS + "?key=" + encodeURIComponent(key), { headers: {
         Upgrade: "websocket", "x-goog-api-key": key } });
       ws = resp.webSocket;
       if (!ws) return null;
