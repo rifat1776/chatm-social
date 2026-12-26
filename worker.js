@@ -60,7 +60,7 @@ const ALLOWED_MODELS = new Set([
   "gemini-4-carbon",
 ]);
 
-const DEFAULT_DAILY_LIMIT = 100; // প্রতি IP, প্রতিদিন (Asia/Dhaka তারিখ অনুযায়ী)
+const DEFAULT_DAILY_LIMIT = 500; // প্রতি IP, প্রতিদিন (Asia/Dhaka তারিখ অনুযায়ী)
 const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024; // ছবি (base64) সহ request-এর জন্য
 const MAX_OUTPUT_TOKENS_CAP = 4096; // app-এর বর্তমান মানের সঙ্গে মিলিয়ে
 
@@ -97,6 +97,8 @@ export default {
         appTokenConfigured: Boolean(env.APP_TOKEN),
         rateLimitKvConfigured: Boolean(env.RATE_LIMIT_KV),
         workersAiConfigured: Boolean(env.AI),
+        dailyLimitPerIp: DEFAULT_DAILY_LIMIT,
+        limitReset: "Asia/Dhaka midnight",
       });
     }
 
@@ -328,7 +330,7 @@ function timingSafeEqual(a, b) {
  * কঠোর limit লাগলে Durable Object ব্যবহার করতে হবে।
  */
 async function consumeDailyQuota(request, env, kind = "chat", limitOverride) {
-  const limit = limitOverride || positiveInt(env.DAILY_LIMIT_PER_IP, DEFAULT_DAILY_LIMIT);
+  const limit = limitOverride || Math.max(DEFAULT_DAILY_LIMIT, positiveInt(env.DAILY_LIMIT_PER_IP, DEFAULT_DAILY_LIMIT));
   if (!env.RATE_LIMIT_KV) {
     return { allowed: true, limit, used: 0, kvMissing: true };
   }
