@@ -401,7 +401,7 @@ async function runLiveSession(client, env, keys, voice, lang, userId, memory) {
       };
       const onClose = (ev) => {
         if (!done) { done = true; clearTimeout(timer);
-          sendJson({ type: "trying", model, code: ev && ev.code ? ev.code : 0 });
+          sendJson({ type: "trying", model, code: ev && ev.code ? ev.code : 0, reason: ev && ev.reason ? String(ev.reason).slice(0,200) : "" });
           resolve(false); }
       };
       ws.addEventListener("message", onMsg);
