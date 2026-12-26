@@ -958,31 +958,35 @@ async function handleBotApi(request,env,ctx,url){
     const appName=(String(body.appName||"My App").replace(/[^\p{L}\p{N} ]/gu,"").trim()||"My App").slice(0,40);
     // per-user + global daily limit (reset Asia/Dhaka 3pm, like chat)
     const day=dhakaDateKey(new Date());
+    let apkUk=null,apkGk=null,apkUsed=0,apkGused=0;
     if(env.RATE_LIMIT_KV){
-      const uk=`apk:${day}:${auth.userId}`, gk=`apk:${day}:__global__`;
-      const used=Number(await env.RATE_LIMIT_KV.get(uk))||0;
-      const gused=Number(await env.RATE_LIMIT_KV.get(gk))||0;
+      apkUk=`apk:${day}:${auth.userId}`; apkGk=`apk:${day}:__global__`;
+      apkUsed=Number(await env.RATE_LIMIT_KV.get(apkUk))||0;
+      apkGused=Number(await env.RATE_LIMIT_KV.get(apkGk))||0;
       const glimit=positiveInt(env.APK_DAILY_LIMIT_GLOBAL,20);
-      if(used>=auth.limit) return json(env,{ok:false,error:"আজকের APK limit শেষ, বিকেল 3টার পর আবার try করুন",limit:auth.limit,used},429);
-      if(gused>=glimit) return json(env,{ok:false,error:"আজকের মোট APK limit শেষ",limit:glimit,used:gused},429);
-      await env.RATE_LIMIT_KV.put(uk,String(used+1),{expirationTtl:172800});
-      await env.RATE_LIMIT_KV.put(gk,String(gused+1),{expirationTtl:172800});
+      if(apkUsed>=auth.limit) return json(env,{ok:false,error:"আজকের APK limit শেষ, বিকেল 3টার পর আবার try করুন",limit:auth.limit,used:apkUsed},429);
+      if(apkGused>=glimit) return json(env,{ok:false,error:"আজকের মোট APK limit শেষ",limit:glimit,used:apkGused},429);
+      // Limit শুধু build সফলভাবে শুরু হলে কাটবে (নিচে dispatch-এর পর)।
     }
     if(!env.GITHUB_TOKEN)
       return json(env,{ok:false,error:"Server-এ GITHUB_TOKEN secret বসানো হয়নি, APK build চালু হয়নি",
         setup:"Cloudflare chatm-server Settings > Variables and secrets > GITHUB_TOKEN (fine-grained PAT, chatm-social repo, Actions: write)"},503);
     const buildId=randomId("b");
     // 1) Gemini writes the app (single plain-Java Activity, no AndroidX)
-    const sys="You write ONE complete Android MainActivity.java file. Plain Java, package com.chatm.generated, extends android.app.Activity, NO AndroidX, NO external libraries, NO internet permission use, build UI in code. Reply ONLY Java code, no markdown fences, max 250 lines. App name: "+appName;
+    const sys="You write ONE complete Android MainActivity.java file. Plain Java, package com.chatm.generated, extends android.app.Activity, NO AndroidX, NO external libraries, NO internet permission use, build UI in code. Reply ONLY Java code, no markdown fences, compact, max 180 lines. App name: "+appName;
     let source="";
-    for(const key of geminiKeys(env)){
+    // Fast model first: helium code লিখতে 25s timeout পেরিয়ে যায়।
+    const codeAttempts=[];
+    for(const key of geminiKeys(env)) codeAttempts.push(["gemini-3.5-flash-lite",key]);
+    for(const key of geminiKeys(env).slice(0,2)) codeAttempts.push(["gemini-4-hydrogen",key]);
+    for(const [model,key] of codeAttempts){
       try{
-        const up=await callGemini(key,"gemini-helium",{contents:[{role:"user",parts:[{text:sys+"\n\nApp request: "+prompt}]}],
-          generationConfig:{maxOutputTokens:4096,thinkingConfig:{thinkingLevel:"minimal"}}},false);
+        const up=await callGemini(key,model,{contents:[{role:"user",parts:[{text:sys+"\n\nApp request: "+prompt}]}],
+          generationConfig:{maxOutputTokens:8192,thinkingConfig:{thinkingLevel:"minimal"}}},false);
         if(!up.ok) continue;
         const data=await up.json().catch(()=>null);
-        source=(data?.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("").trim();
-        if(source) break;
+        const text=(data?.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("").trim();
+        if(text.includes("class MainActivity")){ source=text; break; }
       }catch{}
     }
     source=source.replace(/^```(?:java)?/m,"").replace(/```$/m,"").trim();
@@ -1002,6 +1006,10 @@ async function handleBotApi(request,env,ctx,url){
     if(disp.status!==204){
       const t=await disp.text().catch(()=>"");
       return json(env,{ok:false,error:"Build শুরু করা গেল না (GitHub "+disp.status+")",detail:t.slice(0,200)},502);
+    }
+    if(env.RATE_LIMIT_KV&&apkUk){
+      await env.RATE_LIMIT_KV.put(apkUk,String(apkUsed+1),{expirationTtl:172800});
+      await env.RATE_LIMIT_KV.put(apkGk,String(apkGused+1),{expirationTtl:172800});
     }
     const rec={buildId,userId:auth.userId,appName,prompt:prompt.slice(0,300),created:Date.now(),status:"queued"};
     if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkbuild:"+buildId,JSON.stringify(rec),{expirationTtl:604800});
@@ -1191,7 +1199,7 @@ async function geminiText(env, contents, system) {
     generationConfig: { maxOutputTokens: 4096,
       thinkingConfig: { thinkingLevel: "minimal" } } };
   if (system) body.systemInstruction = { parts: [{ text: system }] };
-  for (const model of ["gemini-helium", "gemini-3.5-flash-lite", "gemini-4-hydrogen"]) {
+  for (const model of ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"]) {
     for (const key of geminiKeys(env)) {
       try {
         const up = await callGemini(key, model, body, false);
