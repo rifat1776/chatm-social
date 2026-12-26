@@ -390,50 +390,59 @@ async function runLiveSession(client, env, keys, voice, lang, userId, memory) {
   client.addEventListener("close", () => { clearTimeout(maxTimer); closeAll(); });
   client.addEventListener("error", () => { clearTimeout(maxTimer); closeAll(); });
 
-  // Try models x keys until setupComplete.
-  outer:
-  for (const model of LIVE_MODELS) {
-    for (const key of keys) {
-      if (closed) break outer;
-      let ws = null;
-      try {
-        const resp = await fetch(LIVE_WS, { headers: {
-          Upgrade: "websocket", "x-goog-api-key": key } });
-        ws = resp.webSocket;
-        if (!ws) continue;
-        ws.accept();
-      } catch { continue; }
-      const ok = await new Promise((resolve) => {
-        let done = false;
-        const timer = setTimeout(() => { if (!done) { done = true; resolve(false); } }, 8000);
-        const onMsg = (ev) => {
-          let msg; try { msg = JSON.parse(ev.data); } catch { return; }
-          if (msg.setupComplete) {
-            if (!done) { done = true; clearTimeout(timer); resolve(true); }
-          }
-        };
-        const onClose = () => { if (!done) { done = true; clearTimeout(timer); resolve(false); } };
-        ws.addEventListener("message", onMsg);
-        ws.addEventListener("close", onClose);
-        ws.addEventListener("error", onClose);
-        try { ws.send(JSON.stringify(liveSetup(model, voice, lang, memory))); }
-        catch { onClose(); }
-        ws._setupCleanup = () => {
-          ws.removeEventListener("message", onMsg);
-          ws.removeEventListener("close", onClose);
-          ws.removeEventListener("error", onClose);
-        };
-      });
-      if (!ok) { try { ws.close(); } catch {} continue; }
-      if (ws._setupCleanup) ws._setupCleanup();
-      upstream = ws; ready = true;
-      sendJson({ type: "ready", model, voice, lang });
-      // flush queued mic audio
-      for (const bytes of pendingAudio.splice(0)) {
-        try { upstream.send(JSON.stringify({ realtimeInput: { audio: {
-          mimeType: "audio/pcm;rate=16000", data: b64encode(bytes) } } })); } catch {}
-      }
-      break outer;
+  // Race models in parallel (different keys) — first setupComplete wins.
+  // Fast: no serial 8s waits. Two rounds max.
+  const tryOne = async (model, key) => {
+    let ws = null;
+    try {
+      const resp = await fetch(LIVE_WS, { headers: {
+        Upgrade: "websocket", "x-goog-api-key": key } });
+      ws = resp.webSocket;
+      if (!ws) return null;
+      ws.accept();
+    } catch { return null; }
+    const ok = await new Promise((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => { if (!done) { done = true; resolve(false); } }, 10000);
+      const onMsg = (ev) => {
+        let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.setupComplete && !done) { done = true; clearTimeout(timer); resolve(true); }
+      };
+      const onClose = (ev) => {
+        if (!done) { done = true; clearTimeout(timer);
+          sendJson({ type: "trying", model, code: ev && ev.code ? ev.code : 0 });
+          resolve(false); }
+      };
+      ws.addEventListener("message", onMsg);
+      ws.addEventListener("close", onClose);
+      ws.addEventListener("error", onClose);
+      try { ws.send(JSON.stringify(liveSetup(model, voice, lang, memory))); }
+      catch { onClose(); }
+      ws._setupCleanup = () => {
+        ws.removeEventListener("message", onMsg);
+        ws.removeEventListener("close", onClose);
+        ws.removeEventListener("error", onClose);
+      };
+    });
+    if (!ok) { try { ws.close(); } catch {} return null; }
+    if (ws._setupCleanup) ws._setupCleanup();
+    return { ws, model };
+  };
+  for (let round = 0; round < 2 && !upstream && !closed; round++) {
+    const attempts = LIVE_MODELS.map((model, i) =>
+      tryOne(model, keys[(i + round * LIVE_MODELS.length) % keys.length]));
+    const results = await Promise.all(attempts);
+    for (const r of results) {
+      if (!r) continue;
+      if (!upstream) { upstream = r.ws; ready = true;
+        sendJson({ type: "ready", model: r.model, voice, lang }); }
+      else { try { r.ws.close(); } catch {} }
+    }
+  }
+  if (upstream) {
+    for (const bytes of pendingAudio.splice(0)) {
+      try { upstream.send(JSON.stringify({ realtimeInput: { audio: {
+        mimeType: "audio/pcm;rate=16000", data: b64encode(bytes) } } })); } catch {}
     }
   }
   if (!upstream) {
