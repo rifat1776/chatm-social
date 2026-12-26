@@ -1146,6 +1146,31 @@ async function tgUsed(env, kind, userId) {
     `${kind}:${dhakaDateKey(new Date())}:${userId}`)) || 0;
 }
 
+const TG_CHANNEL = "@chatmsocial";
+async function tgIsMember(env, telegramUserId, userId) {
+  if (env.RATE_LIMIT_KV) {
+    const cached = await env.RATE_LIMIT_KV.get("tgmember:" + userId);
+    if (cached === "1") return true;
+  }
+  // Bot-কে @chatmsocial channel-এ admin থাকতে হবে, নাহলে check হবে না।
+  const r = await tgCall(env, "getChatMember",
+    { chat_id: TG_CHANNEL, user_id: telegramUserId });
+  const m = r && r.result;
+  const ok = Boolean(m && (["creator", "administrator", "member"].includes(m.status)
+    || (m.status === "restricted" && m.is_member)));
+  if (ok && env.RATE_LIMIT_KV)
+    await env.RATE_LIMIT_KV.put("tgmember:" + userId, "1", { expirationTtl: 600 });
+  return ok;
+}
+async function tgJoinPrompt(env, chatId) {
+  await tgSend(env, chatId,
+    "🔒 Bot ব্যবহার করতে আগে আমাদের channel-এ join করুন:\n" +
+    "👉 @chatmsocial\n\nJoin করার পর নিচের button-এ tap করুন।",
+    { reply_markup: { inline_keyboard: [
+      [{ text: "📢 Channel-এ Join করুন", url: "https://t.me/chatmsocial" }],
+      [{ text: "✅ Join করেছি", callback_data: "check_join" }],
+    ] } });
+}
 async function handleTelegramSetup(request, env, url) {
   const authError = checkAppToken(request, env);
   if (authError) return authError;
@@ -1553,7 +1578,17 @@ async function handleTelegramWebhook(request, env, ctx, url) {
       const userId = "telegram-" + cq.from.id;
       await tgCall(env, "answerCallbackQuery", { callback_query_id: cq.id });
       if (!chatId) return json(env, { ok: true });
-      if (cq.data === "limit") {
+      if (cq.data === "check_join") {
+        if (await tgIsMember(env, cq.from.id, userId)) {
+          await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
+        } else {
+          await tgCall(env, "answerCallbackQuery", { callback_query_id: cq.id,
+            text: "আগে @chatmsocial channel-এ join করুন", show_alert: true });
+          await tgJoinPrompt(env, chatId);
+        }
+      } else if (!(await tgIsMember(env, cq.from.id, userId))) {
+        await tgJoinPrompt(env, chatId);
+      } else if (cq.data === "limit") {
         await tgSend(env, chatId, await tgLimitText(env, userId));
       } else if (String(cq.data || "").startsWith("mode:")) {
         const mode = cq.data.slice(5);
@@ -1583,6 +1618,10 @@ async function handleTelegramWebhook(request, env, ctx, url) {
     if (isGroup && !mentioned) return json(env, { ok: true });
     const cleanText = text.replace(/@apkinchatbot\b/gi, "").trim();
     const low = cleanText.toLowerCase();
+    if (!(await tgIsMember(env, msg.from.id, userId))) {
+      await tgJoinPrompt(env, chatId);
+      return json(env, { ok: true });
+    }
     if (/^\/(start|help)\b/.test(low)) {
       await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
       return json(env, { ok: true });
