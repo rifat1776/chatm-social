@@ -98,7 +98,7 @@ export default {
         rateLimitKvConfigured: Boolean(env.RATE_LIMIT_KV),
         workersAiConfigured: Boolean(env.AI),
         dailyLimitPerIp: DEFAULT_DAILY_LIMIT,
-        limitReset: "Asia/Dhaka midnight",
+        limitReset: "Asia/Dhaka 3pm",
       });
     }
 
@@ -183,10 +183,10 @@ async function handleChat(request, env, ctx) {
   if (!limit.allowed) {
     return json(env, {
       ok: false,
-      error: "আজকের limit শেষ, কাল আবার try করো",
+      error: "আজকের limit শেষ, বিকেল 3টার পর আবার try করুন",
       limit: limit.limit,
       used: limit.used,
-      reset: "Asia/Dhaka মধ্যরাতের পর",
+      reset: "Asia/Dhaka বিকেল 3টার পর",
     }, 429, {
       "x-ratelimit-limit": String(limit.limit),
       "x-ratelimit-remaining": "0",
@@ -353,13 +353,14 @@ async function consumeDailyQuota(request, env, kind = "chat", limitOverride) {
 }
 
 function dhakaDateKey(date) {
-  // en-CA format দেয় YYYY-MM-DD
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Dhaka",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(date);
+  // Limit reset প্রতিদিন বিকেল 3টা (Asia/Dhaka): 3টার আগে আগের cycle, 3টার পর নতুন cycle।
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Dhaka", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", hourCycle: "h23",
+  }).formatToParts(date).map(p => [p.type, p.value]));
+  const cycle = new Date(Date.UTC(+parts.year, +parts.month - 1, +parts.day));
+  if (+parts.hour < 15) cycle.setUTCDate(cycle.getUTCDate() - 1);
+  return cycle.toISOString().slice(0, 10);
 }
 
 function isKeyError(status, body) {
