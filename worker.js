@@ -321,7 +321,6 @@ function liveSetup(model, voice, lang, memory) {
     model: "models/" + model,
     generationConfig: {
       responseModalities: ["AUDIO"],
-      temperature: 0.8,
       speechConfig: {
         voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } },
         languageCode: lang,
@@ -330,16 +329,6 @@ function liveSetup(model, voice, lang, memory) {
     systemInstruction: { parts: [{ text: sys }] },
     inputAudioTranscription: {},
     outputAudioTranscription: {},
-    realtimeInputConfig: {
-      activityHandling: "START_OF_ACTIVITY_INTERRUPTS",
-      automaticActivityDetection: {
-        disabled: false,
-        startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
-        endOfSpeechSensitivity: "END_SENSITIVITY_HIGH",
-        prefixPaddingMs: 20,
-        silenceDurationMs: 500,
-      },
-    },
   }};
 }
 
