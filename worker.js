@@ -84,6 +84,17 @@ function geminiKeys(env) {
   return [...new Set(candidates.filter(Boolean))];
 }
 
+/** সব key-ই fallback-এ থাকবে, কিন্তু শুরুটা প্রতি request-এ ঘুরবে
+ *  (rotation) — যাতে শুধু 1 নম্বর key-র quota শেষ না হয়ে 12টা
+ *  key/project-এর limit সব জায়গায় (app chat, bot chat/codegen/
+ *  image, live token) ভাগ হয়ে ব্যবহৃত হয়। */
+function rotatedKeys(env) {
+  const keys = geminiKeys(env);
+  if (keys.length < 2) return keys;
+  const start = Math.floor(Math.random() * keys.length);
+  return keys.slice(start).concat(keys.slice(0, start));
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -101,6 +112,7 @@ export default {
         apiName: "Rifat API",
         geminiKeyConfigured: geminiKeys(env).length > 0,
         geminiKeyCount: geminiKeys(env).length,
+        geminiKeyRotation: true,
         appTokenConfigured: Boolean(env.APP_TOKEN),
         rateLimitKvConfigured: Boolean(env.RATE_LIMIT_KV),
         workersAiConfigured: Boolean(env.AI),
@@ -159,7 +171,7 @@ export default {
       const memory = await loadMemory(env, cleanUserId(userId), "").catch(() => []);
       const setup = liveSetup("gemini-4-live", voice, lang, memory).setup;
       let lastErr = "";
-      for (const key of geminiKeys(env)) {
+      for (const key of rotatedKeys(env)) {
         try {
           const now = Date.now();
           const resp = await fetch(
@@ -350,7 +362,7 @@ async function handleChat(request, env, ctx) {
   const chain = modelInput === "auto" ? AUTO_CHAIN : [modelInput, ...AUTO_CHAIN.filter((m) => m !== modelInput)];
   const errors = [];
 
-  const keys = geminiKeys(env);
+  const keys = rotatedKeys(env);
   for (const model of chain) {
    for (let ki=0; ki<keys.length; ki++) {
     let upstream;
@@ -412,7 +424,7 @@ async function handleLive(request, env, ctx) {
   }
   const authError = checkAppToken(request, env);
   if (authError) return authError;
-  const keys = geminiKeys(env);
+  const keys = rotatedKeys(env);
   if (!keys.length) return json(env, { ok: false, error: "Server-এ GEMINI_API_KEY বসানো হয়নি" }, 500);
   const limit = await consumeDailyQuota(request, env, "chat", undefined, ctx);
   if (!limit.allowed) return json(env, { ok: false, error: "আজকের limit শেষ, বিকেল 3টার পর আবার try করুন" }, 429);
@@ -547,7 +559,7 @@ async function runLiveSession(client, env, keys, voice, lang, userId, memory) {
     if (ws._setupCleanup) ws._setupCleanup();
     return { ws, model };
   };
-  for (let round = 0; round < 1 && !upstream && !closed; round++) {
+  for (let round = 0; round < Math.ceil(keys.length / LIVE_MODELS.length) && !upstream && !closed; round++) {
     const attempts = LIVE_MODELS.map((model, i) =>
       tryOne(model, keys[(i + round * LIVE_MODELS.length) % keys.length]));
     const results = await Promise.all(attempts);
@@ -823,7 +835,7 @@ async function handleImage(request, env, ctx) {
     positiveInt(payload.steps, 4)));
   // 1) Gemini Nano Banana 3 first, all keys (1-12) in order. Paid-tier/quota failure
   //    falls back silently to FLUX below.
-  const imgKeys = geminiKeys(env);
+  const imgKeys = rotatedKeys(env);
   for (const key of imgKeys) {
     try {
       const up = await callGemini(key, GEMINI_IMAGE_MODEL, {
@@ -1322,7 +1334,7 @@ async function handleBotApi(request,env,ctx,url){
     // Fast model আগে: Hydrogen আগে দিলে 2%-এ আটকে webhook/cron timeout
     // হয়ে যেত। Flash-Lite সাধারণত কয়েক সেকেন্ডে code দেয়।
     const longCodegen=Boolean(body.longCodegen&&auth.admin);
-    const keys=geminiKeys(env);
+    const keys=rotatedKeys(env);
     if(longCodegen){
       // Queue consumer-এ 30s waitUntil সীমা নেই, তাই QUALITY আগে:
       // strong model (Hydrogen/Helium, medium thinking) প্রথমে, weak
@@ -1331,10 +1343,10 @@ async function handleBotApi(request,env,ctx,url){
       if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],55000,"low"]);
       if(keys[2]) codeAttempts.push(["gemini-helium",keys[2],55000,"low"]);
       if(keys[4]) codeAttempts.push(["gemini-3.5-flash-lite",keys[4],55000,"low"]);
-      if(keys[5]) codeAttempts.push(["gemini-3.5-flash-lite",keys[5],55000,"low"]);
+      if(keys[6]) codeAttempts.push(["gemini-3.5-flash-lite",keys[6],55000,"low"]);
     }else{
       if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],14000,"low"]);
-      for(const key of keys.slice(2,4)) codeAttempts.push(["gemini-3.5-flash-lite",key,10000,"low"]);
+      for(const idx of [2,4]) if(keys[idx]) codeAttempts.push(["gemini-3.5-flash-lite",keys[idx],10000,"low"]);
     }
     const codeDeadline=Date.now()+(longCodegen?58000:24000);
     // Quality gate: ছোট/stub code গ্রহণ নয়; দুর্বল হলে পরের strong
@@ -1412,6 +1424,21 @@ async function handleBotApi(request,env,ctx,url){
       });
       setTimeout(resolve,longCodegen?58000:24000);
     });
+    // Race-এ quality code না পেলে বাকি সব key (মোট 12টা পর্যন্ত)
+    // একে একে try হবে — কোনো key-ই fallback-এর বাইরে থাকবে না।
+    if(!source && bestScore<6){
+      const usedIdx=new Set(longCodegen?[0,2,4,6]:[0,2,4]);
+      const fbDeadline=Date.now()+(longCodegen?70000:25000);
+      for(let ki=0;ki<keys.length && Date.now()<fbDeadline;ki++){
+        if(usedIdx.has(ki)) continue;
+        const idx=controllers.length; controllers.push(new AbortController());
+        const entry=["gemini-3.5-flash-lite",keys[ki],longCodegen?30000:10000,"low"];
+        codeAttempts.push(entry);
+        const r=await attempt(entry,idx).catch(()=>null);
+        if(r&&r.score>bestScore){bestScore=r.score;bestSource=r.text;codeModel=r.model;}
+        if(r&&r.score>=6){source=r.text;break;}
+      }
+    }
     if(!source) source=bestSource;
     source=source.replace(/^```(?:java)?/m,"").replace(/```$/m,"").trim();
     if(!source.includes("class MainActivity")||source.length>60000)
@@ -1770,12 +1797,12 @@ async function geminiText(env, contents, system) {
     generationConfig: { maxOutputTokens: 4096,
       thinkingConfig: { thinkingLevel: "minimal" } } };
   if (system) body.systemInstruction = { parts: [{ text: system }] };
-  const deadline = Date.now() + 22000;
+  const deadline = Date.now() + 35000;
   for (const model of ["gemini-3.5-flash-lite", "gemini-helium"]) {
-    for (const key of geminiKeys(env).slice(0, 3)) {
+    for (const key of rotatedKeys(env)) {
       if (Date.now() > deadline) break;
       try {
-        const up = await callGemini(key, model, body, false, 12000);
+        const up = await callGemini(key, model, body, false, 10000);
         if (!up.ok) continue;
         const data = await up.json().catch(() => null);
         const text = (data?.candidates?.[0]?.content?.parts || [])
@@ -2165,7 +2192,7 @@ async function tgCheckPending(env, origin) {
 }
 
 async function tgGenerateImage(env, prompt) {
-  for (const key of geminiKeys(env)) {
+  for (const key of rotatedKeys(env)) {
     try {
       const up = await callGemini(key, GEMINI_IMAGE_MODEL, {
         contents: [{ role: "user", parts: [{ text: prompt }] }],
