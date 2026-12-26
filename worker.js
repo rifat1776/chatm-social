@@ -620,7 +620,7 @@ function buildGeminiRequest(payload) {
   return body;
 }
 
-function callGemini(apiKey, model, body, stream, timeoutMs) {
+function callGemini(apiKey, model, body, stream, timeoutMs, signal) {
   const method = stream ? "streamGenerateContent?alt=sse" : "generateContent";
   // Models without "minimal" get "low" (their fastest) instead of an error.
   if (body.generationConfig && body.generationConfig.thinkingConfig
@@ -637,7 +637,7 @@ function callGemini(apiKey, model, body, stream, timeoutMs) {
       "x-goog-api-key": apiKey,
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs || 25000),
+    signal: signal || AbortSignal.timeout(timeoutMs || 25000),
   });
 }
 
@@ -1305,15 +1305,14 @@ async function handleBotApi(request,env,ctx,url){
       // strong model (Hydrogen/Helium, medium thinking) প্রথমে, weak
       // Flash-Lite শুধু শেষ fallback। আগে Flash-Lite আগে থাকায় app
       // দুর্বল হতো। আলাদা project-এর key ব্যবহার (quota আলাদা)।
-      if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],50000,"low"]);
-      if(keys[2]) codeAttempts.push(["gemini-helium",keys[2],50000,"low"]);
-      if(keys[3]) codeAttempts.push(["gemini-3.8-flash",keys[3],35000,"low"]);
-      if(keys[4]) codeAttempts.push(["gemini-3.5-flash-lite",keys[4],30000,"low"]);
+      if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],70000,"low"]);
+      if(keys[2]) codeAttempts.push(["gemini-helium",keys[2],70000,"low"]);
+      if(keys[4]) codeAttempts.push(["gemini-3.5-flash-lite",keys[4],70000,"low"]);
     }else{
       if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],14000,"low"]);
       for(const key of keys.slice(2,4)) codeAttempts.push(["gemini-3.5-flash-lite",key,10000,"low"]);
     }
-    const codeDeadline=Date.now()+(longCodegen?125000:24000);
+    const codeDeadline=Date.now()+(longCodegen?75000:24000);
     // Quality gate: ছোট/stub code গ্রহণ নয়; দুর্বল হলে পরের strong
     // model আবার লিখবে, সেরাটা fallback হিসেবে থাকবে।
     const qualityScore=(t)=>{
@@ -1329,15 +1328,17 @@ async function handleBotApi(request,env,ctx,url){
       return sc; // >=6 professional
     };
     let bestSource="",bestScore=-1,codeModel="";
-    for(const [model,key,timeoutMs,think] of codeAttempts){
-      if(Date.now()>codeDeadline) break;
+    // Parallel race: strong model ধীর হলে user আটকে থাকবে না; যে model
+    // আগে quality gate পাস করবে সেটাই যাবে, বাকিগুলো cancel।
+    const controllers=codeAttempts.map(()=>new AbortController());
+    let lastEdit=0,lastPct=0;
+    const attempt=async([model,key,timeoutMs,think],idx)=>{
+      const timer=setTimeout(()=>controllers[idx].abort(),timeoutMs);
       try{
-        // Streaming: code যত line লেখা হয়, percentage ততই আসলভাবে বাড়ে
-        // (2%-এ আটকে থেকে হঠাৎ jump নয়)। 5% শুরু -> 38% code শেষ।
         const up=await callGemini(key,model,{contents:[{role:"user",parts:[{text:sysFull+"\n\nApp request: "+prompt}]}],
-          generationConfig:{maxOutputTokens:16384,thinkingConfig:{thinkingLevel:think}}},true,timeoutMs);
-        if(!up.ok||!up.body) continue;
-        let raw="",lastEdit=0,lastPct=0;
+          generationConfig:{maxOutputTokens:16384,thinkingConfig:{thinkingLevel:think}}},true,timeoutMs,controllers[idx].signal);
+        if(!up.ok||!up.body) return null;
+        let raw="";
         const reader=up.body.getReader(); const dec=new TextDecoder(); let buf="";
         for(;;){
           const {done,value}=await reader.read(); if(done) break;
@@ -1352,8 +1353,7 @@ async function handleBotApi(request,env,ctx,url){
           const pct=Math.min(38,5+Math.floor(raw.length/500));
           if(reqBuildId&&env.RATE_LIMIT_KV&&pct>=lastPct+2&&Date.now()-lastEdit>2500){
             lastPct=pct; lastEdit=Date.now();
-            const lineCount=raw.split("\n").length;
-            const stage="App code বানাচ্ছি ("+lineCount+" line লেখা হয়েছে)";
+            const stage="App code বানাচ্ছি ("+raw.split("\n").length+" line লেখা হয়েছে)";
             const pend=await env.RATE_LIMIT_KV.get("tgpending:"+reqBuildId,"json").catch(()=>null);
             if(pend&&pend.phase==="codegen"){
               pend.lastPercent=Math.max(pend.lastPercent||2,pct); pend.lastStage=stage;
@@ -1367,16 +1367,27 @@ async function handleBotApi(request,env,ctx,url){
           }
         }
         const text=raw.trim().replace(/^```(?:java)?/m,"").replace(/```$/m,"").trim();
-        if(text.includes("class MainActivity")
-          &&!/TODO|lorem ipsum|placeholder|androidx|findViewById|\bR\.(id|layout|drawable|string)\b/i.test(text)
-          && (text.match(/\{/g)||[]).length===(text.match(/\}/g)||[]).length){
-          const sc=qualityScore(text);
-          if(sc>bestScore){bestScore=sc;bestSource=text;codeModel=model;}
-          if(sc>=6){ source=text; break; }
-          // দুর্বল code: strong model দিয়ে আবার; সময় শেষ হলে সেরাটাই যাবে।
-        }
-      }catch{}
-    }
+        if(!text.includes("class MainActivity")
+          ||/TODO|lorem ipsum|placeholder|androidx|findViewById|\bR\.(id|layout|drawable|string)\b/i.test(text)
+          ||(text.match(/\{/g)||[]).length!==(text.match(/\}/g)||[]).length) return null;
+        return {text,score:qualityScore(text),model};
+      }catch{ return null; } finally{ clearTimeout(timer); }
+    };
+    await new Promise(resolve=>{
+      let pending=codeAttempts.length;
+      if(!pending) resolve();
+      codeAttempts.forEach((a,idx)=>{
+        attempt(a,idx).then(r=>{
+          if(r&&r.score>bestScore){bestScore=r.score;bestSource=r.text;codeModel=r.model;}
+          if(r&&r.score>=6&&!source){
+            source=r.text;
+            controllers.forEach((c,i)=>{ if(i!==idx) c.abort(); });
+            resolve();
+          } else if(--pending<=0) resolve();
+        });
+      });
+      setTimeout(resolve,longCodegen?75000:24000);
+    });
     if(!source) source=bestSource;
     source=source.replace(/^```(?:java)?/m,"").replace(/```$/m,"").trim();
     if(!source.includes("class MainActivity")||source.length>60000)
@@ -1434,7 +1445,7 @@ async function handleBotApi(request,env,ctx,url){
     if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkbuild:"+buildId,JSON.stringify(rec),{expirationTtl:604800});
     const base=new URL(request.url).origin;
     return json(env,{ok:true,buildId,status:"queued",percent:40,appName,packageName:pkg,versionCode:identity.versionCode,versionName:identity.versionName,isolated,
-      stage:"GitHub queue-তে পাঠানো হয়েছে",
+      stage:"GitHub queue-তে পাঠানো হয়েছে",codeModel,codeScore:bestScore,
       statusUrl:base+"/v1/apk/status?id="+buildId,
       downloadUrl:base+"/v1/apk/download?id="+buildId,
       note:"Status ৫ সেকেন্ড পরপর poll করুন; percent আসল GitHub Actions step অনুযায়ী বাড়বে, 100 হলে downloadUrl থেকে APK নিন"},202);
