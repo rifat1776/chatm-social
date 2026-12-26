@@ -1256,9 +1256,11 @@ async function handleBotApi(request,env,ctx,url){
     const codeAttempts=[];
     // Hydrogen একবারই (20s): দুবার timeout হলে webhook-এর 30s waitUntil
     // পেরিয়ে যেত, user 2%-এ আটকে থাকত। তারপর fast Flash-Lite।
-    if(geminiKeys(env)[0]) codeAttempts.push(["gemini-4-hydrogen",geminiKeys(env)[0],14000]);
-    for(const key of geminiKeys(env).slice(0,2)) codeAttempts.push(["gemini-3.5-flash-lite",key,11000]);
-    const codeDeadline=Date.now()+26000;
+    // Fast model আগে: Hydrogen আগে দিলে 2%-এ আটকে webhook/cron timeout
+    // হয়ে যেত। Flash-Lite সাধারণত কয়েক সেকেন্ডে code দেয়।
+    for(const key of geminiKeys(env).slice(0,2)) codeAttempts.push(["gemini-3.5-flash-lite",key,12000]);
+    if(geminiKeys(env)[0]) codeAttempts.push(["gemini-4-hydrogen",geminiKeys(env)[0],12000]);
+    const codeDeadline=Date.now()+24000;
     for(const [model,key,timeoutMs] of codeAttempts){
       if(Date.now()>codeDeadline) break;
       try{
@@ -1657,6 +1659,11 @@ function tgAppName(prompt) {
   if (m) return m[1].trim();
   const known = prompt.match(/\b(calculator|todo|note|notes|clock|timer|stopwatch|weather|quiz|game|music|photo|expense|budget|calendar|alarm|flashlight|converter|dictionary)\b/i);
   if (known) return known[1][0].toUpperCase() + known[1].slice(1).toLowerCase() + " App";
+  const bn = [[/ক্যালকুলেটর|হিসাব/, "Calculator App"], [/নোট/, "Note App"],
+    [/ঘড়ি|সময়/, "Clock App"], [/আবহাওয়া/, "Weather App"],
+    [/খেলা|গেম/, "Game App"], [/অ্যালার্ম/, "Alarm App"],
+    [/খরচ|বাজেট|হিসাবের খাতা/, "Expense App"], [/কুইজ/, "Quiz App"]];
+  for (const [re, name] of bn) if (re.test(prompt)) return name;
   return "My App";
 }
 
@@ -1692,10 +1699,28 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
         { expirationTtl: 3600 }).catch(() => {});
     }
   }
+  // Code-gen শুরুর আগেই building flag + pending record: এই সময়ে user
+  // message পাঠালে duplicate build হবে না, নাম/progress হারাবে না।
+  const earlyBuildId = (job && job.buildId) || null;
+  if (earlyBuildId && env.RATE_LIMIT_KV) {
+    const prev = await env.RATE_LIMIT_KV.get("tgpending:" + earlyBuildId, "json").catch(() => null);
+    await env.RATE_LIMIT_KV.put("tgpending:" + earlyBuildId, JSON.stringify({
+      buildId: earlyBuildId, chatId,
+      messageId: sent && sent.result ? sent.result.message_id : null,
+      userId, appName, prompt: String(prompt || "").slice(0, 500),
+      created: (prev && prev.created) || Date.now(), phase: "codegen",
+      lastPercent: Math.max(2, (prev && prev.lastPercent) || 2),
+      lastStage: "App code বানাচ্ছি" }), { expirationTtl: 3600 }).catch(() => {});
+    await tgSetBuilding(env, userId, earlyBuildId);
+  }
   const { status, data } = await tgInternalApi(env, origin, "/v1/apk/build",
     "POST", userId, { prompt, appName, userId,
-      buildId: job && job.buildId ? job.buildId : undefined });
+      buildId: earlyBuildId || undefined });
   if (!data.ok) {
+    if (earlyBuildId && env.RATE_LIMIT_KV) {
+      await env.RATE_LIMIT_KV.delete("tgbuilding:" + userId).catch(() => {});
+      await env.RATE_LIMIT_KV.delete("tgpending:" + earlyBuildId).catch(() => {});
+    }
     const errText = "❌ " + (data.error || "APK বানানো গেল না, আবার try করুন");
     if (sent && sent.result) await tgCall(env, "editMessageText", {
       chat_id: chatId, message_id: sent.result.message_id, text: errText });
@@ -1703,7 +1728,7 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
     return;
   }
   const messageId = sent && sent.result ? sent.result.message_id : null;
-  const rec = { buildId: data.buildId, chatId, messageId, userId, appName,
+  const rec = { buildId: data.buildId, chatId, messageId, userId, appName, phase: "dispatched",
     prompt: String(prompt || "").slice(0, 500),
     created: Date.now(), lastPercent: data.percent || 8,
     lastStage: data.stage || "GitHub queue-তে পাঠানো হয়েছে" };
@@ -1731,6 +1756,19 @@ async function tgClaimTerminal(env, buildId) {
 // একটা pending build একবার check; শেষ হলে true।
 async function tgCheckOne(env, origin, rec) {
   const key = "tgpending:" + rec.buildId;
+  if (env.RATE_LIMIT_KV) {
+    const fresh = await env.RATE_LIMIT_KV.get(key, "json").catch(() => null);
+    if (!fresh) return true; // অন্য watcher শেষ করেছে
+    if ((fresh.lastPercent || 0) > (rec.lastPercent || 0)) rec = fresh;
+  }
+  if (rec.phase === "codegen") {
+    if (Date.now() - rec.created < 3 * 60000) return false; // queue resume চালাবে
+    if (!(await tgClaimTerminal(env, rec.buildId))) return false;
+    await tgSend(env, rec.chatId, "❌ APK বানানো যায়নি, আবার try করুন।").catch(() => {});
+    if (env.RATE_LIMIT_KV) { await env.RATE_LIMIT_KV.delete(key);
+      await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId); }
+    return true;
+  }
   const { data } = await tgInternalApi(env, origin,
     "/v1/apk/status?id=" + encodeURIComponent(rec.buildId), "GET",
     rec.userId, null);
@@ -2100,9 +2138,14 @@ async function tgProcessQueue(env, origin) {
     const uid = msg && msg.from ? "telegram-" + msg.from.id : null;
     // আগের attempt-এ build dispatch হয়ে গেলে pending watcher-ই file
     // পাঠাবে; queue job আবার চালালে duplicate হবে।
-    if (uid && await tgBuildingState(env, uid)) {
-      await env.RATE_LIMIT_KV.delete(k.name).catch(() => {});
-      continue;
+    if (uid) {
+      const b = await tgBuildingState(env, uid);
+      // Dispatch হয়ে গেলে pending watcher file পাঠাবে, queue duplicate
+      // হবে। Codegen পর্যায়ে আটকে থাকলে এই job-ই resume করবে।
+      if (b && b.rec.phase !== "codegen") {
+        await env.RATE_LIMIT_KV.delete(k.name).catch(() => {});
+        continue;
+      }
     }
     job.attempts = (job.attempts || 0) + 1;
     if (job.attempts > 3) {
@@ -2194,6 +2237,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       return;
     }
     if (/^\/(start|help)\b/.test(low)) {
+      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId).catch(() => {});
       await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
       return;
     }
@@ -2228,9 +2272,14 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     let prompt = tgStripCommand(cleanText);
     if (env.RATE_LIMIT_KV) {
       const mode = await env.RATE_LIMIT_KV.get("tgmode:" + userId);
-      if (mode && intent === "chat" && !cleanText.startsWith("/")) {
-        intent = mode; prompt = cleanText;
+      if (mode) {
+        // Mode একবারই ব্যবহার হবে: সরাসরি APK/image/PDF চাইলেও mode মুছে
+        // যাবে, নাহলে পরের সাধারণ message ("ki holo") আবার My App build
+        // শুরু করে দিত।
         await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
+        if (intent === "chat" && !cleanText.startsWith("/")) {
+          intent = mode; prompt = cleanText;
+        }
       }
     }
     if (intent !== "chat" && prompt.length < 3) {
