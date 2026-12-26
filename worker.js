@@ -93,6 +93,8 @@ export default {
     }
 
     if (url.pathname === "/health" && request.method === "GET") {
+      const hb = env.RATE_LIMIT_KV
+        ? Number(await env.RATE_LIMIT_KV.get("tgheartbeat").catch(() => 0)) || 0 : 0;
       return json(env, {
         ok: true,
         service: "chatm-server",
@@ -124,6 +126,9 @@ export default {
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
         telegramBot: "@apkinchatbot",
         telegramWebhook: "/telegram/webhook",
+        telegramAckFast: true,
+        telegramQueueResume: true,
+        cronHeartbeatAgeSec: hb ? Math.round((Date.now() - hb) / 1000) : null,
       });
     }
 
@@ -210,8 +215,13 @@ export default {
   async scheduled(event, env, ctx) {
     // Cron প্রতি মিনিটে শুরু হয়, ভেতরে ~৫ সেকেন্ড পরপর GitHub Actions-এর
     // আসল step check করে percentage update + তৈরি হলে APK file পাঠানো।
-    ctx.waitUntil(tgCheckPending(env,
-      "https://chatm-server.rifathossainraa17.workers.dev"));
+    ctx.waitUntil((async () => {
+      const origin = "https://chatm-server.rifathossainraa17.workers.dev";
+      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(
+        "tgheartbeat", String(Date.now()), { expirationTtl: 3600 }).catch(() => {});
+      await tgProcessQueue(env, origin).catch(() => {});
+      await tgCheckPending(env, origin).catch(() => {});
+    })());
   },
 };
 
@@ -586,7 +596,7 @@ function buildGeminiRequest(payload) {
   return body;
 }
 
-function callGemini(apiKey, model, body, stream) {
+function callGemini(apiKey, model, body, stream, timeoutMs) {
   const method = stream ? "streamGenerateContent?alt=sse" : "generateContent";
   // Models without "minimal" get "low" (their fastest) instead of an error.
   if (body.generationConfig && body.generationConfig.thinkingConfig
@@ -603,7 +613,7 @@ function callGemini(apiKey, model, body, stream) {
       "x-goog-api-key": apiKey,
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(25000),
+    signal: AbortSignal.timeout(timeoutMs || 25000),
   });
 }
 
@@ -1147,15 +1157,31 @@ async function handleBotApi(request,env,ctx,url){
     if(!env.GITHUB_TOKEN)
       return json(env,{ok:false,error:"Server-এ GITHUB_TOKEN secret বসানো হয়নি, APK build চালু হয়নি",
         setup:"Cloudflare chatm-server Settings > Variables and secrets > GITHUB_TOKEN (fine-grained PAT, chatm-social repo, Actions: write)"},503);
-    const buildId=randomId("b");
-    const identity=await apkIdentity(env,auth.userId,appName,prompt);
+    const reqBuildId=String(body.buildId||"").replace(/[^A-Za-z0-9_-]/g,"").slice(0,64);
+    const buildId=reqBuildId||randomId("b");
+    let prevRec=null;
+    if(reqBuildId&&env.RATE_LIMIT_KV)
+      prevRec=await env.RATE_LIMIT_KV.get("apkbuild:"+buildId,"json").catch(()=>null);
+    if(prevRec&&prevRec.dispatched){
+      const base0=new URL(request.url).origin;
+      return json(env,{ok:true,buildId,status:"queued",percent:8,appName:prevRec.appName,
+        packageName:prevRec.packageName,versionCode:prevRec.versionCode,
+        versionName:prevRec.versionName,isolated:prevRec.isolated!==false,
+        stage:"GitHub queue-তে পাঠানো হয়েছে",resumed:true,
+        statusUrl:base0+"/v1/apk/status?id="+buildId,
+        downloadUrl:base0+"/v1/apk/download?id="+buildId},202);
+    }
+    const identity=prevRec&&prevRec.packageName
+      ? {packageName:prevRec.packageName,versionCode:prevRec.versionCode,
+         versionName:prevRec.versionName}
+      : await apkIdentity(env,auth.userId,appName,prompt);
     const pkg=identity.packageName;
     // 1) Gemini writes the app (single plain-Java Activity, no AndroidX)
     const sys="You are a senior Android engineer building a polished, professional, "
       +"release-quality app like a top Play Store app, in ONE complete MainActivity.java file. "
       +"Plain Java, package "+pkg+", extends android.app.Activity, NO AndroidX, NO external "
       +"libraries, NO internet use, build all UI in code. Reply ONLY Java code, no markdown "
-      +"fences, max 450 lines. App name: "+appName+".\n"
+      +"fences, max 380 lines. App name: "+appName+".\n"
       +"DESIGN (mandatory): modern design system in code - harmonious color palette chosen for "
       +"this app type (primary, accent, background, surface, text colors as constants), "
       +"gradient header with app title and subtitle, rounded cards (GradientDrawable corner "
@@ -1177,12 +1203,14 @@ async function handleBotApi(request,env,ctx,url){
     let source="";
     // Fast model first: helium code লিখতে 25s timeout পেরিয়ে যায়।
     const codeAttempts=[];
-    for(const key of geminiKeys(env).slice(0,2)) codeAttempts.push(["gemini-4-hydrogen",key]);
-    for(const key of geminiKeys(env)) codeAttempts.push(["gemini-3.5-flash-lite",key]);
+    // Hydrogen একবারই (20s): দুবার timeout হলে webhook-এর 30s waitUntil
+    // পেরিয়ে যেত, user 2%-এ আটকে থাকত। তারপর fast Flash-Lite।
+    if(geminiKeys(env)[0]) codeAttempts.push(["gemini-4-hydrogen",geminiKeys(env)[0]]);
+    for(const key of geminiKeys(env).slice(0,3)) codeAttempts.push(["gemini-3.5-flash-lite",key]);
     for(const [model,key] of codeAttempts){
       try{
         const up=await callGemini(key,model,{contents:[{role:"user",parts:[{text:sys+"\n\nApp request: "+prompt}]}],
-          generationConfig:{maxOutputTokens:16384,thinkingConfig:{thinkingLevel:"low"}}},false);
+          generationConfig:{maxOutputTokens:12288,thinkingConfig:{thinkingLevel:"low"}}},false,20000);
         if(!up.ok) continue;
         const data=await up.json().catch(()=>null);
         const text=(data?.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("").trim();
@@ -1229,7 +1257,7 @@ async function handleBotApi(request,env,ctx,url){
       await env.RATE_LIMIT_KV.put(apkUk,String(apkUsed+1),{expirationTtl:172800});
       await env.RATE_LIMIT_KV.put(apkGk,String(apkGused+1),{expirationTtl:172800});
     }
-    const rec={...rec0,isolated};
+    const rec={...rec0,isolated,dispatched:true};
     if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkbuild:"+buildId,JSON.stringify(rec),{expirationTtl:604800});
     const base=new URL(request.url).origin;
     return json(env,{ok:true,buildId,status:"queued",percent:8,appName,packageName:pkg,versionCode:identity.versionCode,versionName:identity.versionName,isolated,
@@ -1510,13 +1538,27 @@ const tgSleep=(ms)=>new Promise(r=>setTimeout(r,ms));
 function tgProgressText(appName,percent,stage){
   return `📱 ${appName} বানাচ্ছি… ${percent}%\n${stage||"Build চলছে"}\n⏳ তৈরি না হওয়া পর্যন্ত কোনো message পাঠাবেন না। তৈরি হলে APK file এখানেই পাঠাব।`;
 }
-async function tgStartApk(env, origin, chatId, userId, prompt, ctx) {
+async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
-  const appName = tgAppName(prompt);
-  const sent = await tgSend(env, chatId,
-    tgProgressText(appName, 2, "App code বানাচ্ছি"), tgKeyboard());
+  const appName = (job && job.appName) || tgAppName(prompt);
+  let sent = null;
+  if (job && job.messageId) {
+    await tgCall(env, "editMessageText", { chat_id: chatId,
+      message_id: job.messageId,
+      text: tgProgressText(appName, 2, "App code বানাচ্ছি") });
+    sent = { result: { message_id: job.messageId } };
+  } else {
+    sent = await tgSend(env, chatId,
+      tgProgressText(appName, 2, "App code বানাচ্ছি"), tgKeyboard());
+    if (job && job.key && sent && sent.result && env.RATE_LIMIT_KV) {
+      job.messageId = sent.result.message_id; job.appName = appName;
+      await env.RATE_LIMIT_KV.put(job.key, JSON.stringify(job),
+        { expirationTtl: 3600 }).catch(() => {});
+    }
+  }
   const { status, data } = await tgInternalApi(env, origin, "/v1/apk/build",
-    "POST", userId, { prompt, appName, userId });
+    "POST", userId, { prompt, appName, userId,
+      buildId: job && job.buildId ? job.buildId : undefined });
   if (!data.ok) {
     const errText = "❌ " + (data.error || "APK বানানো গেল না, আবার try করুন");
     if (sent && sent.result) await tgCall(env, "editMessageText", {
@@ -1608,7 +1650,7 @@ async function tgCheckOne(env, origin, rec) {
 }
 // Build শুরুর পরপরই প্রায় ১ মিনিট ধরে ৪-৫ সেকেন্ড পরপর update।
 async function tgWatchBuild(env, origin, rec) {
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 6; i++) { // waitUntil 30s-এর মধ্যে; বাকি cron
     if (await tgCheckOne(env, origin, rec).catch(() => false)) return;
     await tgSleep(4000);
   }
@@ -1847,6 +1889,52 @@ async function handleTelegramWebhook(request, env, ctx, url) {
     await env.RATE_LIMIT_KV.put(seenKey, "1", { expirationTtl: 86400 });
   }
   const origin = url.origin;
+  // Telegram webhook-কে সঙ্গে সঙ্গে ack: code-gen/chat/image-এ 30-60s
+  // লাগতে পারে, response আটকে রাখলে Telegram timeout/retry করে আর
+  // Cloudflare কাজ cancel করে দেয় (user 2%-এ আটকে থাকত)। কাজ
+  // waitUntil-এ চলবে; 30s-এ শেষ না হলে KV queue থেকে cron resume করবে।
+  const jobKey = "tgqueue:" + update.update_id;
+  const job = { key: jobKey, update, origin, created: Date.now(),
+    leaseUntil: Date.now() + 45000,
+    buildId: "b" + (await sha256Hex("tg:" + update.update_id)).slice(0, 24) };
+  if (env.RATE_LIMIT_KV)
+    await env.RATE_LIMIT_KV.put(jobKey, JSON.stringify(job),
+      { expirationTtl: 3600 }).catch(() => {});
+  const work = (async () => {
+    try { await processTelegramUpdate(env, ctx, origin, update, job); }
+    finally {
+      if (env.RATE_LIMIT_KV)
+        await env.RATE_LIMIT_KV.delete(jobKey).catch(() => {});
+    }
+  })();
+  if (ctx && ctx.waitUntil) ctx.waitUntil(work); else await work;
+  return json(env, { ok: true });
+}
+async function tgProcessQueue(env, origin) {
+  if (!env.RATE_LIMIT_KV || !env.TELEGRAM_BOT_TOKEN) return;
+  const list = await env.RATE_LIMIT_KV.list({ prefix: "tgqueue:", limit: 20 })
+    .catch(() => null);
+  if (!list) return;
+  for (const k of list.keys) {
+    const job = await env.RATE_LIMIT_KV.get(k.name, "json").catch(() => null);
+    if (!job || !job.update) continue;
+    if (job.leaseUntil && job.leaseUntil > Date.now()) continue; // চলছে
+    const msg = job.update.message;
+    const uid = msg && msg.from ? "telegram-" + msg.from.id : null;
+    // আগের attempt-এ build dispatch হয়ে গেলে pending watcher-ই file
+    // পাঠাবে; queue job আবার চালালে duplicate হবে।
+    if (uid && await env.RATE_LIMIT_KV.get("tgbuilding:" + uid).catch(() => null)) {
+      await env.RATE_LIMIT_KV.delete(k.name).catch(() => {});
+      continue;
+    }
+    job.key = k.name; job.leaseUntil = Date.now() + 240000;
+    await env.RATE_LIMIT_KV.put(k.name, JSON.stringify(job),
+      { expirationTtl: 3600 }).catch(() => {});
+    try { await processTelegramUpdate(env, null, origin, job.update, job); }
+    finally { await env.RATE_LIMIT_KV.delete(k.name).catch(() => {}); }
+  }
+}
+async function processTelegramUpdate(env, ctx, origin, update, job) {
   try {
     if (update.callback_query) {
       const cq = update.callback_query;
@@ -1854,18 +1942,19 @@ async function handleTelegramWebhook(request, env, ctx, url) {
       const userId = "telegram-" + cq.from.id;
       if (env.RATE_LIMIT_KV
           && await env.RATE_LIMIT_KV.get("tgbuilding:" + userId).catch(() => null))
-        return json(env, { ok: true });
-      await tgCall(env, "answerCallbackQuery", { callback_query_id: cq.id });
-      if (!chatId) return json(env, { ok: true });
+        return;
+      if (!chatId) return;
       if (cq.data === "check_join") {
         if (await tgIsMember(env, cq.from.id, userId)) {
+          await tgCall(env, "answerCallbackQuery", { callback_query_id: cq.id });
           await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
         } else {
           await tgCall(env, "answerCallbackQuery", { callback_query_id: cq.id,
             text: "আগে @chatmsocial channel-এ join করুন", show_alert: true });
           await tgJoinPrompt(env, chatId);
         }
-      } else if (!(await tgIsMember(env, cq.from.id, userId))) {
+      } else if (!(await tgCall(env, "answerCallbackQuery",
+          { callback_query_id: cq.id }), await tgIsMember(env, cq.from.id, userId))) {
         await tgJoinPrompt(env, chatId);
       } else if (cq.data === "limit") {
         await tgSend(env, chatId, await tgLimitText(env, userId));
@@ -1880,43 +1969,43 @@ async function handleTelegramWebhook(request, env, ctx, url) {
           await tgSend(env, chatId, TG_MODE_ASK[mode] || "লিখুন।");
         }
       }
-      return json(env, { ok: true });
+      return;
     }
     const msg = update.message;
-    if (!msg || !msg.chat || !msg.from) return json(env, { ok: true });
+    if (!msg || !msg.chat || !msg.from) return;
     const chatId = msg.chat.id;
     const userId = "telegram-" + msg.from.id;
     // APK build চলছে: মাঝখানে message এলে কোনো reply নয়, চুপ থাকবে।
     if (env.RATE_LIMIT_KV
         && await env.RATE_LIMIT_KV.get("tgbuilding:" + userId).catch(() => null))
-      return json(env, { ok: true });
+      return;
     const text = String(msg.text || msg.caption || "").trim();
     if (!text) {
       if (msg.chat.type === "private")
         await tgSend(env, chatId, "লেখা পাঠান — chat, APK, ছবি বা PDF বানাতে পারব।");
-      return json(env, { ok: true });
+      return;
     }
     const isGroup = msg.chat.type !== "private";
     const mentioned = /@apkinchatbot\b/i.test(text) || text.startsWith("/");
-    if (isGroup && !mentioned) return json(env, { ok: true });
+    if (isGroup && !mentioned) return;
     const cleanText = text.replace(/@apkinchatbot\b/gi, "").trim();
     const low = cleanText.toLowerCase();
     if (!(await tgIsMember(env, msg.from.id, userId))) {
       await tgJoinPrompt(env, chatId);
-      return json(env, { ok: true });
+      return;
     }
     if (/^\/(start|help)\b/.test(low)) {
       await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
-      return json(env, { ok: true });
+      return;
     }
     if (/^\/limit\b/.test(low)) {
       await tgSend(env, chatId, await tgLimitText(env, userId));
-      return json(env, { ok: true });
+      return;
     }
     if (/^\/cancel\b/.test(low)) {
       if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
       await tgSend(env, chatId, "ঠিক আছে, বাদ দেওয়া হলো।");
-      return json(env, { ok: true });
+      return;
     }
     const buttonMode = TG_BUTTONS[low];
     if (buttonMode) {
@@ -1928,13 +2017,13 @@ async function handleTelegramWebhook(request, env, ctx, url) {
           "tgmode:" + userId, buttonMode, { expirationTtl: 600 });
         await tgSend(env, chatId, TG_MODE_ASK[buttonMode], tgKeyboard());
       }
-      return json(env, { ok: true });
+      return;
     }
     if (/(ডেভেলপার|developer|কে তৈরি|কে বানিয়|who made|who created|tomake ke)/i.test(cleanText)
         && /(কে|who|সম্পর্কে|about)/i.test(cleanText)) {
       await tgSend(env, chatId,
         "আমাকে তৈরি করেছেন Rifat Hossain, রংপুর জেলা, বাংলাদেশ।");
-      return json(env, { ok: true });
+      return;
     }
     let intent = tgIntent(cleanText);
     let prompt = tgStripCommand(cleanText);
@@ -1950,9 +2039,9 @@ async function handleTelegramWebhook(request, env, ctx, url) {
         "tgmode:" + userId, intent, { expirationTtl: 600 });
       await tgSend(env, chatId, { apk: "কী app বানাব? লিখুন।",
         image: "কী ছবি বানাব? লিখুন।", pdf: "কী নিয়ে PDF বানাব? লিখুন।" }[intent]);
-      return json(env, { ok: true });
+      return;
     }
-    if (intent === "apk") await tgStartApk(env, origin, chatId, userId, prompt, ctx);
+    if (intent === "apk") await tgStartApk(env, origin, chatId, userId, prompt, ctx, job);
     else if (intent === "image") await tgImage(env, chatId, userId, prompt);
     else if (intent === "pdf") await tgPdf(env, chatId, userId, prompt);
     else await tgChat(env, chatId, userId, cleanText);
@@ -1962,7 +2051,7 @@ async function handleTelegramWebhook(request, env, ctx, url) {
       if (chatId) await tgSend(env, chatId, "❌ সমস্যা হয়েছে, আবার try করুন।");
     } catch {}
   }
-  return json(env, { ok: true });
+  return;
 }
 
 function corsHeaders(env) {
