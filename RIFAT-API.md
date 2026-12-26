@@ -46,7 +46,7 @@ Bot এই file Telegram-এ পাঠাবে (50 MB limit-এর ভিতর
 ```
 GET /v1/me -> {"apkLimitPerDay":3,"apkUsedToday":1,"remaining":2}
 ```
-প্রতি user দিনে 3 APK (default), reset বিকেল 3টা Asia/Dhaka। মোট দিনে 20।
+প্রতি user দিনে 3 APK (default), reset রাত 12টা (00:00) Asia/Dhaka। মোট দিনে 20।
 
 ## একবারের setup (Rifat)
 Cloudflare chatm-server > Settings > Variables and secrets-এ secret যোগ:
@@ -58,7 +58,7 @@ Webhook: `POST /telegram/webhook` (secret_token server-এ derived)।
 Setup/status (admin X-App-Token): `POST /telegram/setup`, `GET /telegram/status`।
 Bot command শুধু দুটি: `/start` আর `/admin help`; বাকি কাজ button দিয়ে
 (New app project/Projects/Image/PDF/Chat) — login ছাড়া, প্রতি user আলাদা
-limit (chat 500, APK 3, ছবি 30, PDF 30; reset বিকেল 3টা) আর আলাদা memory/history।
+limit (chat 500, APK 3, ছবি 30, PDF 30; reset রাত 12টা (00:00)) আর আলাদা memory/history।
 APK build percentage আসল GitHub Actions step অনুযায়ী stage-সহ
 ৫ সেকেন্ড পরপর message edit হয়ে বাড়ে, তৈরি হলে APK file bot-এই আসে।
 

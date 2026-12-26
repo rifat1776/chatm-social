@@ -120,7 +120,7 @@ export default {
         memoryStore: env.MEMORY_DB ? "d1" : (env.RATE_LIMIT_KV ? "kv" : "none"),
         globalLearning: true,
         dailyLimitPerIp: DEFAULT_DAILY_LIMIT,
-        limitReset: "Asia/Dhaka 3pm",
+        limitReset: "Asia/Dhaka 00:00",
         fast: true,
         streaming: true,
         fastestModel: AUTO_CHAIN[0],
@@ -342,10 +342,10 @@ async function handleChat(request, env, ctx) {
   if (!limit.allowed) {
     return json(env, {
       ok: false,
-      error: "আজকের limit শেষ, বিকেল 3টার পর আবার try করুন",
+      error: "আজকের limit শেষ, রাত 12টার পর আবার try করুন",
       limit: limit.limit,
       used: limit.used,
-      reset: "Asia/Dhaka বিকেল 3টার পর",
+      reset: "Asia/Dhaka রাত 12টার পর",
     }, 429, {
       "x-ratelimit-limit": String(limit.limit),
       "x-ratelimit-remaining": "0",
@@ -427,7 +427,7 @@ async function handleLive(request, env, ctx) {
   const keys = rotatedKeys(env);
   if (!keys.length) return json(env, { ok: false, error: "Server-এ GEMINI_API_KEY বসানো হয়নি" }, 500);
   const limit = await consumeDailyQuota(request, env, "chat", undefined, ctx);
-  if (!limit.allowed) return json(env, { ok: false, error: "আজকের limit শেষ, বিকেল 3টার পর আবার try করুন" }, 429);
+  if (!limit.allowed) return json(env, { ok: false, error: "আজকের limit শেষ, রাত 12টার পর আবার try করুন" }, 429);
 
   const url = new URL(request.url);
   const voiceIn = url.searchParams.get("voice") || "Aoede";
@@ -730,14 +730,11 @@ async function consumeDailyQuota(request, env, kind = "chat", limitOverride, ctx
 }
 
 function dhakaDateKey(date) {
-  // Limit reset প্রতিদিন বিকেল 3টা (Asia/Dhaka): 3টার আগে আগের cycle, 3টার পর নতুন cycle।
+  // Limit reset প্রতিদিন রাত 12টা (00:00 Asia/Dhaka): calendar date বদলালেই নতুন cycle।
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Dhaka", year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", hourCycle: "h23",
   }).formatToParts(date).map(p => [p.type, p.value]));
-  const cycle = new Date(Date.UTC(+parts.year, +parts.month - 1, +parts.day));
-  if (+parts.hour < 15) cycle.setUTCDate(cycle.getUTCDate() - 1);
-  return cycle.toISOString().slice(0, 10);
+  return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
 function isKeyError(status, body) {
@@ -1220,7 +1217,7 @@ async function handleBotApi(request,env,ctx,url){
         setup:"Cloudflare chatm-server Settings > Variables and secrets > GITHUB_TOKEN (fine-grained PAT, chatm-social repo, Actions: write)"},503);
     const projectId=String(body.projectId||"").replace(/[^A-Za-z0-9_-]/g,"").slice(0,40);
     const appName=(String(body.appName||"My App").replace(/[^\p{L}\p{N} ]/gu,"").trim()||"My App").slice(0,40);
-    // per-user + global daily limit (reset Asia/Dhaka 3pm, like chat)
+    // per-user + global daily limit (reset Asia/Dhaka 00:00, like chat)
     const day=dhakaDateKey(new Date());
     let apkUk=null,apkGk=null,apkUsed=0,apkGused=0;
     const freeRetry=Boolean(body.freeRetry&&auth.admin);
@@ -1229,7 +1226,7 @@ async function handleBotApi(request,env,ctx,url){
       apkUsed=Number(await env.RATE_LIMIT_KV.get(apkUk))||0;
       apkGused=Number(await env.RATE_LIMIT_KV.get(apkGk))||0;
       const glimit=positiveInt(env.APK_DAILY_LIMIT_GLOBAL,20);
-      if(apkUsed>=auth.limit) return json(env,{ok:false,error:"আজকের APK limit শেষ, বিকেল 3টার পর আবার try করুন",limit:auth.limit,used:apkUsed},429);
+      if(apkUsed>=auth.limit) return json(env,{ok:false,error:"আজকের APK limit শেষ, রাত 12টার পর আবার try করুন",limit:auth.limit,used:apkUsed},429);
       if(apkGused>=glimit) return json(env,{ok:false,error:"আজকের মোট APK limit শেষ",limit:glimit,used:apkGused},429);
       // Limit শুধু build সফলভাবে শুরু হলে কাটবে (নিচে dispatch-এর পর)।
     }
@@ -1542,7 +1539,7 @@ async function handleBotApi(request,env,ctx,url){
     let used=0;
     if(env.RATE_LIMIT_KV) used=Number(await env.RATE_LIMIT_KV.get(`apk:${dhakaDateKey(new Date())}:${auth.userId}`))||0;
     return json(env,{ok:true,userId:auth.userId,apkLimitPerDay:auth.limit,apkUsedToday:used,
-      remaining:Math.max(0,auth.limit-used),limitReset:"Asia/Dhaka 3pm"});
+      remaining:Math.max(0,auth.limit-used),limitReset:"Asia/Dhaka 00:00"});
   }
   return json(env,{ok:false,error:"এই API ঠিকানা নেই",
     endpoints:["POST /v1/apk/build","GET /v1/apk/status?id=","GET /v1/apk/download?id=","GET /v1/me","POST /v1/keys (admin)"]},404);
@@ -2222,7 +2219,7 @@ async function tgGenerateImage(env, prompt) {
 async function tgImage(env, chatId, userId, prompt) {
   const quota = await tgQuota(env, "tgimage", userId, TG_IMAGE_LIMIT);
   if (!quota.allowed) {
-    await tgSend(env, chatId, "❌ আজকের ছবির limit শেষ, বিকেল 3টার পর আবার try করুন।");
+    await tgSend(env, chatId, "❌ আজকের ছবির limit শেষ, রাত 12টার পর আবার try করুন।");
     return;
   }
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "upload_photo" });
@@ -2306,7 +2303,7 @@ function tgMakePdf(title, bodyText) {
 async function tgPdf(env, chatId, userId, prompt) {
   const quota = await tgQuota(env, "tgpdf", userId, 30);
   if (!quota.allowed) {
-    await tgSend(env, chatId, "❌ আজকের PDF limit শেষ, বিকেল 3টার পর আবার try করুন।");
+    await tgSend(env, chatId, "❌ আজকের PDF limit শেষ, রাত 12টার পর আবার try করুন।");
     return;
   }
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "upload_document" });
@@ -2334,7 +2331,7 @@ async function tgPdf(env, chatId, userId, prompt) {
 async function tgChat(env, chatId, userId, text, proj) {
   const quota = await tgQuota(env, "tgchat", userId, TG_CHAT_LIMIT);
   if (!quota.allowed) {
-    await tgSend(env, chatId, "❌ আজকের chat limit শেষ, বিকেল 3টার পর আবার try করুন।");
+    await tgSend(env, chatId, "❌ আজকের chat limit শেষ, রাত 12টার পর আবার try করুন।");
     return;
   }
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
@@ -2385,7 +2382,7 @@ async function tgLimitText(env, userId) {
     tgUsed(env, "tgchat", userId), tgUsed(env, "tgimage", userId),
     tgUsed(env, "tgpdf", userId), tgUsed(env, "apk", userId)]);
   const apkLimit = positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3);
-  return "📊 আজকের limit (reset বিকেল 3টা):\n" +
+  return "📊 আজকের limit (reset রাত 12টা):\n" +
     `💬 Chat: ${chat}/${TG_CHAT_LIMIT}\n📱 APK: ${apk}/${apkLimit}\n` +
     `🖼 ছবি: ${image}/${TG_IMAGE_LIMIT}\n📄 PDF: ${pdf}/30`;
 }
