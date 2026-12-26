@@ -241,6 +241,8 @@ export default {
         const { update, job } = msg.body || {};
         if (update) await processTelegramUpdate(env, ctx, origin, update,
           { ...(job || {}), viaQueue: true });
+        if (env.RATE_LIMIT_KV && job && job.key)
+          await env.RATE_LIMIT_KV.delete(job.key).catch(() => {});
         msg.ack();
       } catch { msg.retry({ delaySeconds: 30 }); }
     }
@@ -2170,6 +2172,10 @@ async function handleTelegramWebhook(request, env, ctx, url) {
   if (env.TG_QUEUE && typeof env.TG_QUEUE.send === "function") {
     try {
       await env.TG_QUEUE.send({ update, job });
+      // Queue-ই এখন মালিক: KV backup job থাকলে cron পরে একই update
+      // আবার চালিয়ে duplicate build/APK পাঠাত।
+      if (env.RATE_LIMIT_KV)
+        await env.RATE_LIMIT_KV.delete(jobKey).catch(() => {});
       return json(env, { ok: true });
     } catch {} // queue fail হলে নিচের waitUntil + KV cron backup
   }
