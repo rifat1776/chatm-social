@@ -132,7 +132,7 @@ export default {
         apkProgress: "github-actions-steps",
         apkProgressPollSeconds: 5,
         apkIsolatedPackage: true,
-        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, projectInstructionAI: true, telegramUsersCount: true,
+        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, projectInstructionAI: true, projectRenameOnly: true, telegramUsersCount: true,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
@@ -1161,7 +1161,11 @@ function apkSlug(appName,prompt){
 }
 async function apkIdentity(env,userId,appName,prompt,seedExtra){
   const specific=appName&&appName.toLowerCase()!=="my app";
-  const seed=userId+"|"+(seedExtra?seedExtra+"|":"")+(specific?appName.toLowerCase()
+  // Project-এর package নাম বদলালেও একই থাকবে (update install হবে);
+  // seed শুধু project id, app name নয়।
+  const seed=(seedExtra&&seedExtra.startsWith("proj:"))
+    ? userId+"|"+seedExtra
+    : userId+"|"+(seedExtra?seedExtra+"|":"")+(specific?appName.toLowerCase()
     :String(prompt||"").toLowerCase().replace(/\s+/g," ").trim());
   const hash=(await sha256Hex(seed)).slice(0,8);
   const packageName="com.rifat.app."+apkSlug(appName,prompt)+".a"+hash;
@@ -1256,10 +1260,25 @@ async function handleBotApi(request,env,ctx,url){
         statusUrl:base0+"/v1/apk/status?id="+buildId,
         downloadUrl:base0+"/v1/apk/download?id="+buildId},202);
     }
-    const identity=prevRec&&prevRec.packageName
-      ? {packageName:prevRec.packageName,versionCode:prevRec.versionCode,
-         versionName:prevRec.versionName}
-      : await apkIdentity(env,auth.userId,appName,prompt,projectId?"proj:"+projectId:"");
+    let projRec=null;
+    if(projectId&&env.RATE_LIMIT_KV)
+      projRec=await env.RATE_LIMIT_KV.get("tgproject:"+auth.userId+":"+projectId,"json").catch(()=>null);
+    let identity;
+    if(prevRec&&prevRec.packageName){
+      identity={packageName:prevRec.packageName,versionCode:prevRec.versionCode,
+         versionName:prevRec.versionName};
+    }else if(projRec&&projRec.packageName){
+      // Rename/update-এ একই package + signing, শুধু version বাড়বে।
+      let vc=(projRec.versionCode||1)+1;
+      if(env.RATE_LIMIT_KV){
+        const k="apkver:"+projRec.packageName;
+        vc=Math.max(vc,(Number(await env.RATE_LIMIT_KV.get(k).catch(()=>0))||0)+1);
+        await env.RATE_LIMIT_KV.put(k,String(vc));
+      }
+      identity={packageName:projRec.packageName,versionCode:vc,versionName:"1."+(vc-1)};
+    }else{
+      identity=await apkIdentity(env,auth.userId,appName,prompt,projectId?"proj:"+projectId:"");
+    }
     const pkg=identity.packageName;
     // 1) Gemini writes the app (single plain-Java Activity, no AndroidX)
     const sys="You are a senior Android engineer building a polished, professional, "
@@ -1330,13 +1349,29 @@ async function handleBotApi(request,env,ctx,url){
       +"variable used inside a click listener is a field or final.";
     const prevCode=auth.admin?String(body.prevCode||"").slice(0,14000):"";
     const projectContext=auth.admin?String(body.projectContext||"").slice(0,3000):"";
-    let sysFull=prevCode?sys+"\nPROJECT UPDATE: this project already has the app below. "
-      +"Keep its working features, package and design identity; apply the new request "
-      +"as an update and return the COMPLETE improved MainActivity.java:\n"+prevCode:sys;
+    let sysFull=prevCode?sys+"\nPROJECT UPDATE - MINIMAL CHANGE RULE (mandatory): this project "
+      +"already has the app below. Change ONLY what the user asked for in this instruction "
+      +"(e.g. only the name, only a color, only one button, only the requested feature). "
+      +"Keep EVERYTHING else exactly as it is: same design, colors, layout, text, features, "
+      +"logic, data keys. Do NOT redesign, do NOT add unasked features, do NOT remove or "
+      +"rename anything else. If only the app name changes, keep the code identical except "
+      +"the displayed title text. Return the COMPLETE MainActivity.java:\n"+prevCode:sys;
     if(projectContext) sysFull+="\nPROJECT CONTEXT (this project's own memory/history/builds only; "
       +"the user instruction applies to THIS project's app, keep existing features "
       +"unless the user says remove/replace, never mix another project):\n"+projectContext;
     let source="";
+    const exactSource=auth.admin?String(body.exactSource||"").slice(0,60000):"";
+    const oldAppName=auth.admin?String(body.oldAppName||"").slice(0,40):"";
+    if(exactSource.includes("class MainActivity")){
+      // Rename-only: AI code আবার লিখবে না, আগের code হুবহু থাকবে,
+      // শুধু string-এ দেখানো পুরোনো নাম বদলে নতুন নাম বসবে।
+      source=exactSource;
+      if(oldAppName&&oldAppName!==appName){
+        for(const variant of [oldAppName+" App",oldAppName])
+          source=source.replace(/"([^"\\]*(?:\\.[^"\\]*)*)"/g,(m,inner)=>
+            '"'+inner.split(variant).join(appName)+'"');
+      }
+    }
     // Fast model first: helium code লিখতে 25s timeout পেরিয়ে যায়।
     const codeAttempts=[];
     // Hydrogen একবারই (20s): দুবার timeout হলে webhook-এর 30s waitUntil
@@ -1419,7 +1454,7 @@ async function handleBotApi(request,env,ctx,url){
         return {text,score:qualityScore(text),model};
       }catch{ return null; } finally{ clearTimeout(timer); }
     };
-    await new Promise(resolve=>{
+    if(!source) await new Promise(resolve=>{
       let pending=codeAttempts.length;
       if(!pending) resolve();
       codeAttempts.forEach((a,idx)=>{
@@ -1494,7 +1529,7 @@ async function handleBotApi(request,env,ctx,url){
     if(projectId&&env.RATE_LIMIT_KV){
       const pk="tgproject:"+auth.userId+":"+projectId;
       const proj=await env.RATE_LIMIT_KV.get(pk,"json").catch(()=>null);
-      if(proj){ proj.code=source.slice(0,60000); proj.packageName=pkg;
+      if(proj){ proj.code=source.slice(0,60000); proj.packageName=pkg; proj.appName=appName;
         proj.versionCode=identity.versionCode; proj.versionName=identity.versionName;
         proj.lastBuildId=buildId; proj.updated=Date.now();
         proj.lastPrompt=prompt.slice(0,500); proj.lastStatus="building";
@@ -1862,6 +1897,27 @@ function tgAppName(prompt) {
   return "My App";
 }
 
+// "App er name R calculate dao" / "নামটা R calculate রাখো" /
+function tgParseRename(text){
+  const t=String(text||"").trim();
+  if(/(name|নাম)\s*(ki|কি|what)/i.test(t)) return "";
+  const clean=(x)=>String(x||"").replace(/^["'“”]+|["'“”।.!]+$/g,"")
+    .replace(/\s+(dao|din|rakho|koro|korun|দাও|দিন|রাখো|করো|করুন|please)$/i,"")
+    .replace(/[^\p{L}\p{N} ]/gu,"").trim().slice(0,40);
+  let m=t.match(/(?:rename|change)\s+(?:the\s+)?(?:app\s+)?(?:name\s+)?to\s+["“']?(.+?)["”']?\s*$/i);
+  if(m) return clean(m[1]);
+  m=t.match(/(?:app\s*(?:er|এর)?\s*)?(?:name|নাম)\s*(?:ta|টা)?\s*(?:hobe|হবে|:|-|=)?\s*["“']?([\p{L}\p{N}][\p{L}\p{N} ]{0,38}?)["”']?\s*(?:dao|din|rakho|koro|korun|দাও|দিন|রাখো|করো|করুন)?\s*[।.!]?$/iu);
+  if(m){ const n=clean(m[1]); if(n&&!/^(ki|কি|what|dao|দাও)$/i.test(n)) return n; }
+  m=t.match(/^["“']?([\p{L}\p{N}][\p{L}\p{N} ]{1,38}?)["”']?\s+(?:name|নাম)\s*(?:dao|rakho|koro|দাও|রাখো|করো)\s*[।.!]?$/iu);
+  if(m) return clean(m[1]);
+  return "";
+}
+function tgIsRenameOnly(text){
+  const t=String(text||"").toLowerCase();
+  if(!tgParseRename(text)) return false;
+  // নাম ছাড়া অন্য কাজ চাইলে rename-only নয়
+  return !/(add|যোগ|color|colour|রং|button|বাটন|feature|ফিচার|dark|theme|থিম|icon|আইকন|history|search|সার্চ|fix|bug|delete|ডিলিট|remove|সরাও|font|ফন্ট|screen|স্ক্রিন|design|ডিজাইন)/.test(t);
+}
 async function tgInternalApi(env, origin, path, method, userId, body) {
   const req = new Request(origin + path, { method,
     headers: { "x-app-token": env.APP_TOKEN || "", "x-user-id": userId,
@@ -2076,7 +2132,14 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
   const proj = (job && job.projectId)
     ? await tgProjectGet(env, userId, job.projectId)
     : await tgActiveProject(env, userId);
-  const appName = proj ? proj.name : ((job && job.appName) || tgAppName(prompt));
+  const renameTo = tgParseRename(prompt);
+  const oldAppName = proj ? (proj.appName || proj.name) : "";
+  const appName = renameTo || (proj ? (proj.appName || proj.name)
+    : ((job && job.appName) || tgAppName(prompt)));
+  if (proj && renameTo && proj.appName !== renameTo) {
+    proj.appName = renameTo;
+    await tgProjectSave(env, userId, proj).catch(() => {});
+  }
   if (proj) await tgProjectNoteBuild(env, userId, proj.id, prompt, "building");
   let sent = null;
   if (job && job.messageId) {
@@ -2116,6 +2179,8 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
       projectId: proj ? proj.id : undefined,
       projectContext: projectContext || undefined,
       prevCode: proj && proj.code ? proj.code : undefined,
+      exactSource: (proj && proj.code && tgIsRenameOnly(prompt)) ? proj.code : undefined,
+      oldAppName: oldAppName || undefined,
       buildId: earlyBuildId || undefined,
       longCodegen: Boolean(job && (job.viaQueue || job.attempts)) });
   if (!data.ok) {
