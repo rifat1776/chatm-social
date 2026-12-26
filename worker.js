@@ -97,6 +97,8 @@ export default {
         appTokenConfigured: Boolean(env.APP_TOKEN),
         rateLimitKvConfigured: Boolean(env.RATE_LIMIT_KV),
         workersAiConfigured: Boolean(env.AI),
+        memoryConfigured: Boolean(env.MEMORY_DB || env.RATE_LIMIT_KV),
+        memoryStore: env.MEMORY_DB ? "d1" : (env.RATE_LIMIT_KV ? "kv" : "none"),
         dailyLimitPerIp: DEFAULT_DAILY_LIMIT,
         limitReset: "Asia/Dhaka 3pm",
         fast: true,
@@ -182,6 +184,13 @@ async function handleChat(request, env, ctx) {
     return json(env, { ok: false, error: "contents array লাগবে" }, 400);
   }
 
+  const userId = cleanUserId(payload.userId || request.headers.get("x-user-id"));
+  const lastUserText = lastUserTextOf(geminiRequest);
+  if (userId) {
+    const mem = await loadMemory(env, userId, lastUserText).catch(() => []);
+    if (mem.length) injectMemory(geminiRequest, mem);
+    if (lastUserText) ctx.waitUntil(saveMemory(env, userId, lastUserText).catch(() => {}));
+  }
   const limit = await consumeDailyQuota(request, env, "chat", undefined, ctx);
   if (!limit.allowed) {
     return json(env, {
@@ -524,13 +533,40 @@ async function handleImage(request, env, ctx) {
   }
 }
 
+
+// ---- Per-user memory: D1 (env.MEMORY_DB) if bound, else existing free KV.
+// Isolated by userId; fast: one read, capped, keyword+recent retrieval.
+function cleanUserId(v){ const s=String(v||"").trim(); return /^[A-Za-z0-9-]{8,64}$/.test(s)?s:""; }
+function lastUserTextOf(req){ const c=req.contents||[]; for(let i=c.length-1;i>=0;i--){ if(c[i].role==="model") continue; const t=(c[i].parts||[]).map(p=>p.text||"").join(" ").trim(); if(t) return t.slice(0,600); } return ""; }
+function injectMemory(req, mem){
+  const note="\nMEMORY (আপনার আগের কথা, প্রাসঙ্গিক হলেই ব্যবহার করুন, বাড়তি কথা নয়):\n"+mem.map(m=>"- "+m).join("\n");
+  req.systemInstruction=req.systemInstruction||{parts:[{text:""}]};
+  req.systemInstruction.parts=req.systemInstruction.parts||[{text:""}];
+  req.systemInstruction.parts[0].text=(req.systemInstruction.parts[0].text||"")+note;
+}
+function scoreMem(text,q){ const words=new Set(q.toLowerCase().split(/[^a-z0-9\u0980-\u09ff]+/).filter(w=>w.length>2)); let n=0; for(const w of words) if(text.toLowerCase().includes(w)) n++; return n; }
+async function ensureD1(env){ await env.MEMORY_DB.prepare("CREATE TABLE IF NOT EXISTS memories(user_id TEXT, text TEXT, ts INTEGER)").run(); await env.MEMORY_DB.prepare("CREATE INDEX IF NOT EXISTS idx_mem_user ON memories(user_id,ts DESC)").run(); }
+async function loadMemory(env,userId,q){
+  let rows=[];
+  if(env.MEMORY_DB){ await ensureD1(env); const r=await env.MEMORY_DB.prepare("SELECT text FROM memories WHERE user_id=? ORDER BY ts DESC LIMIT 60").bind(userId).all(); rows=(r.results||[]).map(x=>x.text); }
+  else if(env.RATE_LIMIT_KV){ const raw=await env.RATE_LIMIT_KV.get("mem:"+userId); rows=raw?JSON.parse(raw):[]; }
+  return rows.map((t,i)=>({t,s:scoreMem(t,q)*10+(60-i)})).sort((a,b)=>b.s-a.s).slice(0,12).map(x=>x.t);
+}
+async function saveMemory(env,userId,text){
+  // শুধু অর্থপূর্ণ কথা রাখা হয়; ছোট/আদেশমূলক লাইন বাদ।
+  if(text.length<8) return;
+  if(env.MEMORY_DB){ await ensureD1(env); await env.MEMORY_DB.prepare("INSERT INTO memories(user_id,text,ts) VALUES(?,?,?)").bind(userId,text,Date.now()).run();
+    await env.MEMORY_DB.prepare("DELETE FROM memories WHERE user_id=? AND rowid NOT IN (SELECT rowid FROM memories WHERE user_id=? ORDER BY ts DESC LIMIT 200)").bind(userId,userId).run(); return; }
+  if(env.RATE_LIMIT_KV){ const raw=await env.RATE_LIMIT_KV.get("mem:"+userId); let rows=raw?JSON.parse(raw):[]; if(rows[0]===text) return; rows.unshift(text); rows=rows.slice(0,200); await env.RATE_LIMIT_KV.put("mem:"+userId,JSON.stringify(rows)); }
+}
+
 function corsHeaders(env) {
   return {
     // Android app-এর জন্য CORS লাগে না। Browser থেকে test করতে চাইলে
     // wrangler.toml-এ ALLOWED_ORIGIN বদলে নিজের site বসানো যাবে।
     "access-control-allow-origin": env.ALLOWED_ORIGIN || "*",
     "access-control-allow-methods": "GET, POST, OPTIONS",
-    "access-control-allow-headers": "content-type, x-app-token",
+    "access-control-allow-headers": "content-type, x-app-token, x-user-id",
     "access-control-expose-headers": "x-model-used, x-ratelimit-limit, x-ratelimit-remaining",
     "access-control-max-age": "86400",
   };

@@ -11,7 +11,7 @@ workers_dev = true
 
 [vars]
 # প্রতি IP প্রতিদিন কতবার AI ডাকতে পারবে (Asia/Dhaka তারিখ অনুযায়ী)
-DAILY_LIMIT_PER_IP = "100"
+DAILY_LIMIT_PER_IP = "500"
 # একটা request সর্বোচ্চ কত বড় হতে পারবে (bytes); ছবি সহ প্রায় 8 MB
 MAX_BODY_BYTES = "8388608"
 # Browser থেকে ডাকলে কোন origin চলবে; Android app-এর জন্য "*" ঠিক আছে,
@@ -30,3 +30,10 @@ id = "9e583197beaa4f5ab0f7a2eb12fff7bd"
 # Cloudflare Workers AI binding (chat fallback + FLUX image; API key লাগে না)
 [ai]
 binding = "AI"
+
+# Per-user memory: এখন existing free KV দিয়ে চলছে।
+# D1 চালু করতে Cloudflare-এ database বানিয়ে নিচের id বসিয়ে comment তুলুন:
+# [[d1_databases]]
+# binding = "MEMORY_DB"
+# database_name = "chatm-memory"
+# database_id = "<id>"
