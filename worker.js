@@ -151,7 +151,6 @@ export default {
                 uses: 1,
                 expireTime: new Date(now + 30 * 60000).toISOString(),
                 newSessionExpireTime: new Date(now + 2 * 60000).toISOString(),
-                liveConnectConstraints: { bidiGenerateContentSetup: setup },
               }) });
           const data = await resp.json().catch(() => ({}));
           if (resp.ok && data.name) {
