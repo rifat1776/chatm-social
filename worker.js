@@ -314,7 +314,7 @@ function liveSetup(model, voice, lang, memory) {
     ? "আপনি ChatM Social-এর warm female voice assistant। সবসময় পরিষ্কার বাংলায়, আপনি/করুন সম্বোধনে, ছোট স্বাভাবিক বাক্যে উত্তর দিন। বাড়তি কথা, list, markdown নয়। দ্রুত উত্তর দিন।"
     : "You are ChatM Social's warm female voice assistant. Always reply in clear English, in short natural sentences. No lists or markdown. Answer fast.";
   if (memory && memory.length) {
-    sys += (bn ? "\nMEMORY (প্রাসঙ্গিক হলেই ব্যবহার করুন):\n" : "\nMEMORY (use only if relevant):\n")
+    sys += (bn ? "\nMEMORY — শিখে প্রয়োগ করুন, correction পুরোনোর উপর প্রাধান্য পাবে:\n" : "\nMEMORY — learn and apply; corrections override older info:\n")
       + memory.map((m) => "- " + m).join("\n");
   }
   return { setup: {
@@ -751,7 +751,7 @@ async function handleImage(request, env, ctx) {
 function cleanUserId(v){ const s=String(v||"").trim(); return /^[A-Za-z0-9-]{8,64}$/.test(s)?s:""; }
 function lastUserTextOf(req){ const c=req.contents||[]; for(let i=c.length-1;i>=0;i--){ if(c[i].role==="model") continue; const t=(c[i].parts||[]).map(p=>p.text||"").join(" ").trim(); if(t) return t.slice(0,600); } return ""; }
 function injectMemory(req, mem){
-  const note="\nMEMORY (আপনার আগের কথা, প্রাসঙ্গিক হলেই ব্যবহার করুন, বাড়তি কথা নয়):\n"+mem.map(m=>"- "+m).join("\n");
+  const note="\nMEMORY — LEARN AND APPLY: আগের correction/preference অবশ্যই পরে প্রয়োগ করুন; correction পুরোনো তথ্যের উপর প্রাধান্য পাবে, একই ভুল আবার নয়। প্রাসঙ্গিক হলেই ব্যবহার করুন, বাড়তি কথা নয়:\n"+mem.map(m=>"- "+m).join("\n");
   req.systemInstruction=req.systemInstruction||{parts:[{text:""}]};
   req.systemInstruction.parts=req.systemInstruction.parts||[{text:""}];
   req.systemInstruction.parts[0].text=(req.systemInstruction.parts[0].text||"")+note;
@@ -762,11 +762,17 @@ async function loadMemory(env,userId,q){
   let rows=[];
   if(env.MEMORY_DB){ await ensureD1(env); const r=await env.MEMORY_DB.prepare("SELECT text FROM memories WHERE user_id=? ORDER BY ts DESC LIMIT 60").bind(userId).all(); rows=(r.results||[]).map(x=>x.text); }
   else if(env.RATE_LIMIT_KV){ const raw=await env.RATE_LIMIT_KV.get("mem:"+userId); rows=raw?JSON.parse(raw):[]; }
-  return rows.map((t,i)=>({t,s:scoreMem(t,q)*10+(60-i)})).sort((a,b)=>b.s-a.s).slice(0,12).map(x=>x.t);
+  return rows.map((t,i)=>({t,s:scoreMem(t,q)*10+(60-i)+(/^\[(correction|preference)\]/i.test(t)?500:0)})).sort((a,b)=>b.s-a.s).slice(0,12).map(x=>x.t);
 }
 async function saveMemory(env,userId,text){
-  // শুধু অর্থপূর্ণ কথা রাখা হয়; ছোট/আদেশমূলক লাইন বাদ।
-  if(text.length<8) return;
+  // Learn from corrections/preferences and apply later (tagged, boosted).
+  const low = text.toLowerCase();
+  const isCorrection = /(ভুল|ঠিক নয়|ঠিক না|এটা না|ওটা না|আগেরটা বাদ|correction|wrong|not that|instead|এর বদলে|বরং)/.test(low);
+  const isPreference = /(আমি পছন্দ|আমার পছন্দ|পছন্দ করি|ভালো লাগে|ভালো লাগে না|সবসময়|কখনো|মনে রাখ|মনে রেখ|prefer|preference|always|never|remember)/.test(low);
+  if (isCorrection) text = "[correction] " + text;
+  else if (isPreference) text = "[preference] " + text;
+  // শুধু অর্থপূর্ণ কথা রাখা হয়; ছোট/আদেশমূলক লাইন বাদ (correction/preference ছাড়া)।
+  if(text.length<8 && !isCorrection && !isPreference) return;
   if(env.MEMORY_DB){ await ensureD1(env); await env.MEMORY_DB.prepare("INSERT INTO memories(user_id,text,ts) VALUES(?,?,?)").bind(userId,text,Date.now()).run();
     await env.MEMORY_DB.prepare("DELETE FROM memories WHERE user_id=? AND rowid NOT IN (SELECT rowid FROM memories WHERE user_id=? ORDER BY ts DESC LIMIT 200)").bind(userId,userId).run(); return; }
   if(env.RATE_LIMIT_KV){ const raw=await env.RATE_LIMIT_KV.get("mem:"+userId); let rows=raw?JSON.parse(raw):[]; if(rows[0]===text) return; rows.unshift(text); rows=rows.slice(0,200); await env.RATE_LIMIT_KV.put("mem:"+userId,JSON.stringify(rows)); }
