@@ -117,6 +117,8 @@ export default {
         apkApi: true,
         apkProgress: "github-actions-steps",
         apkProgressPollSeconds: 5,
+        apkIsolatedPackage: true,
+        apkProfessionalUi: true,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
@@ -1049,8 +1051,63 @@ async function botAuth(request,env,bodyUserId){
   }
   return null;
 }
+
+// ---- Isolated app identity: package/version/signing per app ----
+// Same user + same app identity -> same package, versionCode only goes up,
+// same signing key (escrowed in KV, never in repo/APK). Different app or
+// different user -> different package, so apps install side by side and
+// never clash on version or signature.
+function apkSlug(appName,prompt){
+  let slug=String(appName||"").toLowerCase().replace(/[^a-z0-9]+/g,"");
+  if(slug.length<3||slug==="myapp"){
+    const words=String(prompt||"").toLowerCase().match(/[a-z][a-z0-9]{2,}/g)||[];
+    slug=(words.slice(0,2).join("")||"myapp");
+  }
+  if(!/^[a-z]/.test(slug)) slug="app"+slug;
+  return slug.slice(0,24);
+}
+async function apkIdentity(env,userId,appName,prompt){
+  const specific=appName&&appName.toLowerCase()!=="my app";
+  const seed=userId+"|"+(specific?appName.toLowerCase()
+    :String(prompt||"").toLowerCase().replace(/\s+/g," ").trim());
+  const hash=(await sha256Hex(seed)).slice(0,8);
+  const packageName="com.rifat.app."+apkSlug(appName,prompt)+".a"+hash;
+  let versionCode=1;
+  if(env.RATE_LIMIT_KV){
+    const k="apkver:"+packageName;
+    versionCode=(Number(await env.RATE_LIMIT_KV.get(k).catch(()=>0))||0)+1;
+    await env.RATE_LIMIT_KV.put(k,String(versionCode));
+  }
+  return {packageName,versionCode,versionName:"1."+(versionCode-1)};
+}
 async function handleBotApi(request,env,ctx,url){
   const path=url.pathname;
+  if(path==="/v1/apk/keystore" && request.method==="POST"){
+    // Workflow-only: one-time build token (hash in build record, 20 min).
+    let body={}; try{body=await request.json();}catch{return json(env,{ok:false,error:"JSON ঠিক নেই"},400);}
+    const id=String(body.buildId||"").replace(/[^A-Za-z0-9_-]/g,"").slice(0,64);
+    const token=String(body.token||"");
+    if(!id||!token||!env.RATE_LIMIT_KV) return json(env,{ok:false,error:"token লাগবে"},401);
+    const rec=await env.RATE_LIMIT_KV.get("apkbuild:"+id,"json").catch(()=>null);
+    if(!rec||!rec.packageName||!rec.keyTokenHash
+        ||Date.now()-rec.created>20*60000
+        ||!timingSafeEqual(await sha256Hex(token),rec.keyTokenHash))
+      return json(env,{ok:false,error:"token ঠিক নেই বা মেয়াদ শেষ"},401);
+    const k="apkkey:"+rec.packageName;
+    if(body.action==="get"){
+      const existing=await env.RATE_LIMIT_KV.get(k).catch(()=>null);
+      return json(env,{ok:true,exists:Boolean(existing),keystore_b64:existing||null});
+    }
+    if(body.action==="put"){
+      const b64=String(body.keystore_b64||"");
+      if(b64.length<500||b64.length>20000||!/^[A-Za-z0-9+/=]+$/.test(b64))
+        return json(env,{ok:false,error:"keystore ঠিক নেই"},400);
+      const existing=await env.RATE_LIMIT_KV.get(k).catch(()=>null);
+      if(!existing) await env.RATE_LIMIT_KV.put(k,b64); // first key wins, never replaced
+      return json(env,{ok:true,stored:!existing});
+    }
+    return json(env,{ok:false,error:"action ঠিক নেই"},400);
+  }
   if(path==="/v1/keys" && request.method==="POST"){
     const auth=await botAuth(request,env,"");
     if(!auth||!auth.admin) return json(env,{ok:false,error:"Admin X-App-Token লাগবে"},401);
@@ -1091,37 +1148,79 @@ async function handleBotApi(request,env,ctx,url){
       return json(env,{ok:false,error:"Server-এ GITHUB_TOKEN secret বসানো হয়নি, APK build চালু হয়নি",
         setup:"Cloudflare chatm-server Settings > Variables and secrets > GITHUB_TOKEN (fine-grained PAT, chatm-social repo, Actions: write)"},503);
     const buildId=randomId("b");
+    const identity=await apkIdentity(env,auth.userId,appName,prompt);
+    const pkg=identity.packageName;
     // 1) Gemini writes the app (single plain-Java Activity, no AndroidX)
-    const sys="You write ONE complete Android MainActivity.java file. Plain Java, package com.chatm.generated, extends android.app.Activity, NO AndroidX, NO external libraries, NO internet permission use, build UI in code. Reply ONLY Java code, no markdown fences, compact, max 180 lines. App name: "+appName;
+    const sys="You are a senior Android engineer building a polished, professional, "
+      +"release-quality app like a top Play Store app, in ONE complete MainActivity.java file. "
+      +"Plain Java, package "+pkg+", extends android.app.Activity, NO AndroidX, NO external "
+      +"libraries, NO internet use, build all UI in code. Reply ONLY Java code, no markdown "
+      +"fences, max 450 lines. App name: "+appName+".\n"
+      +"DESIGN (mandatory): modern design system in code - harmonious color palette chosen for "
+      +"this app type (primary, accent, background, surface, text colors as constants), "
+      +"gradient header with app title and subtitle, rounded cards (GradientDrawable corner "
+      +"radius 16-24dp, subtle elevation/shadow), consistent 16-20dp padding and spacing, "
+      +"clear type scale (title 24-28sp bold, section 16-18sp, body 14-15sp), primary buttons "
+      +"rounded with accent color and white bold text, secondary buttons outlined, inputs in "
+      +"rounded surface with hint, list rows as cards, empty-state message with icon-like "
+      +"symbol, status/feedback text. Use dp conversion helper, ScrollView where content can "
+      +"grow, 48dp minimum touch targets, contentDescription on icon buttons. NO plain "
+      +"default gray buttons, NO raw unstyled TextView screens, NO placeholder, NO TODO, "
+      +"NO lorem ipsum, NO dead buttons - every control must work.\n"
+      +"FUNCTION (mandatory): implement the requested app COMPLETELY and correctly - real "
+      +"logic, input validation with friendly errors, save user data with SharedPreferences "
+      +"when the app has data (notes/todo/expense/settings etc.) and restore on launch, "
+      +"handle rotation/process restart gracefully for key state, format numbers/dates "
+      +"nicely, confirm destructive actions. UI language matches the user request language. "
+      +"If the request is vague, build the most useful complete version of that app type "
+      +"with sensible sample-free starting state.";
     let source="";
     // Fast model first: helium code লিখতে 25s timeout পেরিয়ে যায়।
     const codeAttempts=[];
-    for(const key of geminiKeys(env)) codeAttempts.push(["gemini-3.5-flash-lite",key]);
     for(const key of geminiKeys(env).slice(0,2)) codeAttempts.push(["gemini-4-hydrogen",key]);
+    for(const key of geminiKeys(env)) codeAttempts.push(["gemini-3.5-flash-lite",key]);
     for(const [model,key] of codeAttempts){
       try{
         const up=await callGemini(key,model,{contents:[{role:"user",parts:[{text:sys+"\n\nApp request: "+prompt}]}],
-          generationConfig:{maxOutputTokens:8192,thinkingConfig:{thinkingLevel:"minimal"}}},false);
+          generationConfig:{maxOutputTokens:16384,thinkingConfig:{thinkingLevel:"low"}}},false);
         if(!up.ok) continue;
         const data=await up.json().catch(()=>null);
         const text=(data?.candidates?.[0]?.content?.parts||[]).map(p=>p.text||"").join("").trim();
-        if(text.includes("class MainActivity")){ source=text; break; }
+        if(text.includes("class MainActivity")&&!/TODO|lorem ipsum|placeholder/i.test(text)){ source=text; break; }
       }catch{}
     }
     source=source.replace(/^```(?:java)?/m,"").replace(/```$/m,"").trim();
-    if(!source.includes("class MainActivity")||source.length>30000)
+    if(!source.includes("class MainActivity")||source.length>60000)
       return json(env,{ok:false,error:"App code বানানো গেল না, আবার try করুন"},502);
-    if(!source.includes("package com.chatm.generated"))
-      source="package com.chatm.generated;\n"+source.replace(/^package\s+[\w.]+;/m,"");
+    source="package "+pkg+";\n"+source.replace(/^\s*package\s+[\w.]+;/m,"").trimStart();
     // 2) Dispatch GitHub Actions build
     const repo=env.GITHUB_REPO||APK_REPO_DEFAULT;
     const b64=btoa(unescape(encodeURIComponent(source)));
-    const disp=await fetch(`https://api.github.com/repos/${repo}/actions/workflows/apk-build.yml/dispatches`,{
+    const keyToken=randomId("k")+randomId("");
+    const rec0={buildId,userId:auth.userId,appName,prompt:prompt.slice(0,300),
+      created:Date.now(),status:"queued",packageName:pkg,
+      versionCode:identity.versionCode,versionName:identity.versionName,
+      keyTokenHash:await sha256Hex(keyToken)};
+    if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkbuild:"+buildId,JSON.stringify(rec0),{expirationTtl:604800});
+    const dispatch=(inputs)=>fetch(`https://api.github.com/repos/${repo}/actions/workflows/apk-build.yml/dispatches`,{
       method:"POST",
       headers:{authorization:"Bearer "+env.GITHUB_TOKEN,accept:"application/vnd.github+json",
         "content-type":"application/json","user-agent":"chatm-server"},
-      body:JSON.stringify({ref:env.GITHUB_BRANCH||"main",
-        inputs:{build_id:buildId,app_name:appName,source_b64:b64}})});
+      body:JSON.stringify({ref:env.GITHUB_BRANCH||"main",inputs})});
+    let isolated=true;
+    let disp=await dispatch({build_id:buildId,app_name:appName,source_b64:b64,
+      package_name:pkg,version_code:String(identity.versionCode),
+      version_name:identity.versionName,key_token:keyToken,
+      server_url:new URL(request.url).origin});
+    if(disp.status===422){
+      // Repo-তে পুরোনো workflow থাকলে (নতুন inputs চেনে না) bot যেন না ভাঙে:
+      // পুরোনো package-এ source ফিরিয়ে fallback build। Workflow update
+      // হলেই পরের build থেকে isolated package/version/signing চালু হবে।
+      isolated=false;
+      const legacy=source.replace(/^package\s+[\w.]+;/m,"package com.chatm.generated;");
+      disp=await dispatch({build_id:buildId,app_name:appName,
+        source_b64:btoa(unescape(encodeURIComponent(legacy)))});
+    }
     if(disp.status!==204){
       const t=await disp.text().catch(()=>"");
       return json(env,{ok:false,error:"Build শুরু করা গেল না (GitHub "+disp.status+")",detail:t.slice(0,200)},502);
@@ -1130,10 +1229,10 @@ async function handleBotApi(request,env,ctx,url){
       await env.RATE_LIMIT_KV.put(apkUk,String(apkUsed+1),{expirationTtl:172800});
       await env.RATE_LIMIT_KV.put(apkGk,String(apkGused+1),{expirationTtl:172800});
     }
-    const rec={buildId,userId:auth.userId,appName,prompt:prompt.slice(0,300),created:Date.now(),status:"queued"};
+    const rec={...rec0,isolated};
     if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkbuild:"+buildId,JSON.stringify(rec),{expirationTtl:604800});
     const base=new URL(request.url).origin;
-    return json(env,{ok:true,buildId,status:"queued",percent:8,appName,
+    return json(env,{ok:true,buildId,status:"queued",percent:8,appName,packageName:pkg,versionCode:identity.versionCode,versionName:identity.versionName,isolated,
       stage:"GitHub queue-তে পাঠানো হয়েছে",
       statusUrl:base+"/v1/apk/status?id="+buildId,
       downloadUrl:base+"/v1/apk/download?id="+buildId,
@@ -1162,7 +1261,7 @@ async function handleBotApi(request,env,ctx,url){
     // Asset HEAD শুধু publish শেষ হলে (বা run খুঁজে না পেলে) — প্রতি poll-এ নয়।
     if(prog.publishDone||!prog.runId){
       if(await assetDone()) return json(env,{ok:true,buildId:id,status:"done",percent:100,
-        stage:"APK তৈরি",appName:rec?rec.appName:undefined,
+        stage:"APK তৈরি",appName:rec?rec.appName:undefined,packageName:rec?rec.packageName:undefined,versionCode:rec?rec.versionCode:undefined,versionName:rec?rec.versionName:undefined,isolated:rec?rec.isolated:undefined,
         completedSteps:prog.completedSteps,totalSteps:prog.totalSteps,steps:prog.steps,
         runId:prog.runId,runUrl:prog.runUrl,
         downloadUrl:new URL(request.url).origin+"/v1/apk/download?id="+id,apkUrl:assetUrl});

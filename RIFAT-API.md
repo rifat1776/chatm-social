@@ -60,3 +60,12 @@ Bot-এ: chat, `/apk`, `/image`, `/pdf`, `/limit` — login ছাড়া, প
 limit (chat 500, APK 3, ছবি 30, PDF 30; reset বিকেল 3টা) আর আলাদা memory/history।
 APK build percentage আসল GitHub Actions step অনুযায়ী stage-সহ
 ৫ সেকেন্ড পরপর message edit হয়ে বাড়ে, তৈরি হলে APK file bot-এই আসে।
+
+## Professional + isolated apps
+প্রতিটা app শুরু থেকেই professional UI (gradient header, rounded card,
+design system, icon, working feature, data save) দিয়ে বানানো হয় — placeholder নয়।
+প্রতিটা app-এর আলাদা package (`com.rifat.app.<name>.a<hash>`), আলাদা signing key
+(server KV-তে, repo-তে নয়) আর নিজের version ধারা: অন্য app-এর সঙ্গে install/
+update clash হবে না, একই app আবার বানালে একই package/key-তে versionCode বেড়ে
+update হবে। Build response/status-এ `packageName`, `versionCode`, `versionName`,
+`isolated` আসে।
