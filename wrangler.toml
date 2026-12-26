@@ -37,3 +37,7 @@ binding = "AI"
 # binding = "MEMORY_DB"
 # database_name = "chatm-memory"
 # database_id = "<id>"
+
+# Telegram bot pending APK check (percentage + file delivery)
+[triggers]
+crons = ["* * * * *"]

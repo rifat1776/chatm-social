@@ -117,6 +117,9 @@ export default {
         apkApi: true,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
+        telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
+        telegramBot: "@apkinchatbot",
+        telegramWebhook: "/telegram/webhook",
       });
     }
 
@@ -176,6 +179,16 @@ export default {
       return handleImage(request, env, ctx);
     }
 
+    if (url.pathname === "/telegram/webhook" && request.method === "POST") {
+      return handleTelegramWebhook(request, env, ctx, url);
+    }
+    if (url.pathname === "/telegram/setup" && request.method === "POST") {
+      return handleTelegramSetup(request, env, url);
+    }
+    if (url.pathname === "/telegram/status" && request.method === "GET") {
+      return handleTelegramStatus(request, env);
+    }
+
     if (url.pathname.startsWith("/v1/")) {
       return handleBotApi(request, env, ctx, url);
     }
@@ -188,6 +201,13 @@ export default {
     }
 
     return json(env, { ok: false, error: "এই ঠিকানা নেই" }, 404);
+  },
+
+  async scheduled(event, env, ctx) {
+    // প্রতি মিনিটে pending APK build check: percentage update + তৈরি হলে
+    // Telegram-এ APK file পাঠানো।
+    ctx.waitUntil(tgCheckPending(env,
+      "https://chatm-server.rifathossainraa17.workers.dev"));
   },
 };
 
@@ -1041,6 +1061,542 @@ async function handleBotApi(request,env,ctx,url){
     endpoints:["POST /v1/apk/build","GET /v1/apk/status?id=","GET /v1/apk/download?id=","GET /v1/me","POST /v1/keys (admin)"]},404);
 }
 
+
+
+// ---- Telegram bot @apkinchatbot (Rifat API) ----
+// Webhook: POST /telegram/webhook (secret_token derived from APP_TOKEN,
+// never the bot token). Setup/status: X-App-Token only. Bot token and
+// GitHub token stay in Cloudflare secrets. Per-user limit + memory +
+// chat history are isolated by Telegram user id in KV.
+const TG_API = "https://api.telegram.org/bot";
+const TG_CHAT_LIMIT = 500, TG_IMAGE_LIMIT = 30;
+
+async function tgSecret(env) {
+  return (await sha256Hex("tg-webhook:" + (env.APP_TOKEN || ""))).slice(0, 40);
+}
+async function tgCall(env, method, body) {
+  if (!env.TELEGRAM_BOT_TOKEN) return null;
+  try {
+    const r = await fetch(TG_API + env.TELEGRAM_BOT_TOKEN + "/" + method, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    return await r.json().catch(() => null);
+  } catch { return null; }
+}
+async function tgUpload(env, method, fields, fileField, bytes, filename, mime) {
+  if (!env.TELEGRAM_BOT_TOKEN) return null;
+  try {
+    const fd = new FormData();
+    for (const [k, v] of Object.entries(fields)) fd.append(k, String(v));
+    fd.append(fileField, new Blob([bytes], { type: mime }), filename);
+    const r = await fetch(TG_API + env.TELEGRAM_BOT_TOKEN + "/" + method,
+      { method: "POST", body: fd });
+    return await r.json().catch(() => null);
+  } catch { return null; }
+}
+async function tgSend(env, chatId, text, extra) {
+  const chunks = [];
+  let t = String(text || "");
+  while (t.length > 4000) { chunks.push(t.slice(0, 4000)); t = t.slice(4000); }
+  chunks.push(t);
+  let last = null;
+  for (const c of chunks) {
+    last = await tgCall(env, "sendMessage",
+      { chat_id: chatId, text: c, ...(extra || {}) });
+    extra = null;
+  }
+  return last;
+}
+function tgKeyboard() {
+  return { reply_markup: { inline_keyboard: [
+    [{ text: "📱 APK বানাও", callback_data: "mode:apk" },
+     { text: "🖼 ছবি বানাও", callback_data: "mode:image" }],
+    [{ text: "📄 PDF বানাও", callback_data: "mode:pdf" },
+     { text: "📊 আমার Limit", callback_data: "limit" }],
+  ] } };
+}
+async function tgQuota(env, kind, userId, limit) {
+  if (!env.RATE_LIMIT_KV) return { allowed: true, used: 0, limit };
+  const key = `${kind}:${dhakaDateKey(new Date())}:${userId}`;
+  const used = Number(await env.RATE_LIMIT_KV.get(key)) || 0;
+  if (used >= limit) return { allowed: false, used, limit };
+  await env.RATE_LIMIT_KV.put(key, String(used + 1), { expirationTtl: 172800 });
+  return { allowed: true, used: used + 1, limit };
+}
+async function tgUsed(env, kind, userId) {
+  if (!env.RATE_LIMIT_KV) return 0;
+  return Number(await env.RATE_LIMIT_KV.get(
+    `${kind}:${dhakaDateKey(new Date())}:${userId}`)) || 0;
+}
+
+async function handleTelegramSetup(request, env, url) {
+  const authError = checkAppToken(request, env);
+  if (authError) return authError;
+  if (!env.TELEGRAM_BOT_TOKEN)
+    return json(env, { ok: false, error: "TELEGRAM_BOT_TOKEN secret নেই" }, 503);
+  const origin = url.origin;
+  const hook = await tgCall(env, "setWebhook", {
+    url: origin + "/telegram/webhook",
+    secret_token: await tgSecret(env),
+    allowed_updates: ["message", "callback_query"],
+    drop_pending_updates: false,
+  });
+  await tgCall(env, "setMyCommands", { commands: [
+    { command: "start", description: "শুরু করুন" },
+    { command: "apk", description: "Chat করে APK বানান" },
+    { command: "image", description: "ছবি বানান" },
+    { command: "pdf", description: "PDF বানান" },
+    { command: "limit", description: "আজকের limit দেখুন" },
+    { command: "help", description: "সাহায্য" },
+  ] });
+  await tgCall(env, "setMyDescription", {
+    description: "Chat করে Android APK, ছবি আর PDF বানান। সাধারণ প্রশ্নের উত্তরও পাবেন।\n" +
+      "উদাহরণ: একটা calculator app বানাও" });
+  await tgCall(env, "setMyShortDescription", {
+    short_description: "Chat করে APK, ছবি, PDF বানান — Rifat API" });
+  const me = await tgCall(env, "getMe", {});
+  const info = await tgCall(env, "getWebhookInfo", {});
+  return json(env, { ok: Boolean(hook && hook.ok),
+    bot: me && me.result ? "@" + me.result.username : null,
+    webhookUrl: info && info.result ? info.result.url : null,
+    pendingUpdates: info && info.result ? info.result.pending_update_count : null,
+    lastError: info && info.result ? (info.result.last_error_message || null) : null });
+}
+async function handleTelegramStatus(request, env) {
+  const authError = checkAppToken(request, env);
+  if (authError) return authError;
+  if (!env.TELEGRAM_BOT_TOKEN)
+    return json(env, { ok: false, telegramConfigured: false }, 503);
+  const me = await tgCall(env, "getMe", {});
+  const info = await tgCall(env, "getWebhookInfo", {});
+  return json(env, { ok: Boolean(me && me.ok), telegramConfigured: true,
+    bot: me && me.result ? "@" + me.result.username : null,
+    webhookUrl: info && info.result ? info.result.url : null,
+    pendingUpdates: info && info.result ? info.result.pending_update_count : null,
+    lastError: info && info.result ? (info.result.last_error_message || null) : null,
+    apkBuildConfigured: Boolean(env.GITHUB_TOKEN) });
+}
+
+async function geminiText(env, contents, system) {
+  const body = { contents,
+    generationConfig: { maxOutputTokens: 4096,
+      thinkingConfig: { thinkingLevel: "minimal" } } };
+  if (system) body.systemInstruction = { parts: [{ text: system }] };
+  for (const model of ["gemini-helium", "gemini-3.5-flash-lite", "gemini-4-hydrogen"]) {
+    for (const key of geminiKeys(env)) {
+      try {
+        const up = await callGemini(key, model, body, false);
+        if (!up.ok) continue;
+        const data = await up.json().catch(() => null);
+        const text = (data?.candidates?.[0]?.content?.parts || [])
+          .map(p => p.text || "").join("").trim();
+        if (text) return text;
+      } catch {}
+    }
+  }
+  const cf = await callWorkersAiChat(env, buildGeminiRequest(
+    { contents, systemInstruction: body.systemInstruction }), false, null)
+    .catch(() => null);
+  if (cf) {
+    const data = await cf.json().catch(() => null);
+    return (data?.candidates?.[0]?.content?.parts || [])
+      .map(p => p.text || "").join("").trim();
+  }
+  return "";
+}
+
+function tgIntent(text) {
+  const t = String(text || "").trim();
+  const low = t.toLowerCase();
+  if (/^\/(apk|app)\b/.test(low)) return "apk";
+  if (/^\/(image|img|photo)\b/.test(low)) return "image";
+  if (/^\/pdf\b/.test(low)) return "pdf";
+  const make = /(বানাও|বানিয়ে|বানিয়ে|তৈরি করো|তৈরি করে|make|build|create|generate|banao|baniye|banaw|dao|দাও)/.test(low);
+  if (!make) return "chat";
+  if (/(apk|android app|অ্যাপ|এপ বান|app বান|app banao|app banaw|application)/.test(low)
+      && !/(ছবি|image|pdf)/.test(low)) return "apk";
+  if (/(pdf|পিডিএফ)/.test(low) && !/(ছবি না|image na)/.test(low)) return "pdf";
+  if (/(ছবি|image|picture|photo|ইমেজ|chobi|chhobi)/.test(low)) return "image";
+  if (/\bapp\b/.test(low)) return "apk";
+  return "chat";
+}
+function tgStripCommand(text) {
+  return String(text || "").replace(/^\/(apk|app|image|img|photo|pdf)(@\w+)?\s*/i, "").trim();
+}
+function tgAppName(prompt) {
+  const m = prompt.match(/(?:app name|নাম|name)\s*[:\-]\s*([A-Za-z0-9 ]{2,30})/i);
+  if (m) return m[1].trim();
+  const known = prompt.match(/\b(calculator|todo|note|notes|clock|timer|stopwatch|weather|quiz|game|music|photo|expense|budget|calendar|alarm|flashlight|converter|dictionary)\b/i);
+  if (known) return known[1][0].toUpperCase() + known[1].slice(1).toLowerCase() + " App";
+  return "My App";
+}
+
+async function tgInternalApi(env, origin, path, method, userId, body) {
+  const req = new Request(origin + path, { method,
+    headers: { "x-app-token": env.APP_TOKEN || "", "x-user-id": userId,
+      "content-type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined });
+  const resp = await handleBotApi(req, env, { waitUntil() {} },
+    new URL(origin + path));
+  return { status: resp.status, data: await resp.json().catch(() => ({})) };
+}
+
+async function tgStartApk(env, origin, chatId, userId, prompt) {
+  await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
+  const appName = tgAppName(prompt);
+  const { status, data } = await tgInternalApi(env, origin, "/v1/apk/build",
+    "POST", userId, { prompt, appName, userId });
+  if (!data.ok) {
+    await tgSend(env, chatId, "❌ " + (data.error || "APK বানানো গেল না, আবার try করুন"));
+    return;
+  }
+  const sent = await tgSend(env, chatId,
+    `📱 ${appName} বানাচ্ছি… ${data.percent || 5}%\nতৈরি হলে APK file এখানেই পাঠাব।`);
+  const messageId = sent && sent.result ? sent.result.message_id : null;
+  if (env.RATE_LIMIT_KV) {
+    await env.RATE_LIMIT_KV.put("tgpending:" + data.buildId, JSON.stringify({
+      buildId: data.buildId, chatId, messageId, userId, appName,
+      created: Date.now(), lastPercent: data.percent || 5 }),
+      { expirationTtl: 3600 });
+  }
+}
+async function tgCheckPending(env, origin) {
+  if (!env.RATE_LIMIT_KV || !env.TELEGRAM_BOT_TOKEN) return;
+  const list = await env.RATE_LIMIT_KV.list({ prefix: "tgpending:", limit: 50 })
+    .catch(() => null);
+  if (!list) return;
+  for (const k of list.keys) {
+    const rec = await env.RATE_LIMIT_KV.get(k.name, "json").catch(() => null);
+    if (!rec) continue;
+    const { data } = await tgInternalApi(env, origin,
+      "/v1/apk/status?id=" + encodeURIComponent(rec.buildId), "GET",
+      rec.userId, null);
+    const ageMin = (Date.now() - rec.created) / 60000;
+    if (data.status === "done" && data.apkUrl) {
+      if (rec.messageId) await tgCall(env, "editMessageText", {
+        chat_id: rec.chatId, message_id: rec.messageId,
+        text: `📱 ${rec.appName} বানানো শেষ… 100%` });
+      const doc = await tgCall(env, "sendDocument", {
+        chat_id: rec.chatId, document: data.apkUrl,
+        caption: `✅ ${rec.appName} তৈরি। Install করতে file-এ tap করুন।` });
+      if (doc && doc.ok) await env.RATE_LIMIT_KV.delete(k.name);
+      continue;
+    }
+    if (data.status === "failed" || ageMin > 15) {
+      await tgSend(env, rec.chatId,
+        "❌ APK বানানো যায়নি, আবার try করুন। Limit ফেরত পেতে বিকেল 3টার পর আবার হবে।");
+      await env.RATE_LIMIT_KV.delete(k.name);
+      continue;
+    }
+    const percent = Math.max(rec.lastPercent || 5, data.percent || 20);
+    if (rec.messageId && percent !== rec.lastPercent) {
+      await tgCall(env, "editMessageText", { chat_id: rec.chatId,
+        message_id: rec.messageId,
+        text: `📱 ${rec.appName} বানাচ্ছি… ${percent}%\nতৈরি হলে APK file এখানেই পাঠাব।` });
+      rec.lastPercent = percent;
+      await env.RATE_LIMIT_KV.put(k.name, JSON.stringify(rec),
+        { expirationTtl: 3600 });
+    }
+  }
+}
+
+async function tgGenerateImage(env, prompt) {
+  for (const key of geminiKeys(env)) {
+    try {
+      const up = await callGemini(key, GEMINI_IMAGE_MODEL, {
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: { responseModalities: ["TEXT", "IMAGE"],
+          imageConfig: { imageSize: "1K" } } }, false);
+      if (!up.ok) continue;
+      const data = await up.json().catch(() => null);
+      for (const part of data?.candidates?.[0]?.content?.parts || []) {
+        const inline = part.inlineData || part.inline_data;
+        if (inline && typeof inline.data === "string" && inline.data.length > 100)
+          return { bytes: b64decode(inline.data),
+            mime: inline.mimeType || inline.mime_type || "image/png" };
+      }
+    } catch {}
+  }
+  if (env.AI && typeof env.AI.run === "function") {
+    try {
+      const out = await env.AI.run(CF_IMAGE_MODEL, { prompt, steps: 4 });
+      if (out && typeof out.image === "string")
+        return { bytes: b64decode(out.image), mime: "image/jpeg" };
+      if (out instanceof ArrayBuffer || ArrayBuffer.isView(out))
+        return { bytes: out, mime: "image/png" };
+    } catch {}
+  }
+  return null;
+}
+async function tgImage(env, chatId, userId, prompt) {
+  const quota = await tgQuota(env, "tgimage", userId, TG_IMAGE_LIMIT);
+  if (!quota.allowed) {
+    await tgSend(env, chatId, "❌ আজকের ছবির limit শেষ, বিকেল 3টার পর আবার try করুন।");
+    return;
+  }
+  await tgCall(env, "sendChatAction", { chat_id: chatId, action: "upload_photo" });
+  const progress = await tgSend(env, chatId, "🖼 ছবি বানাচ্ছি… 10%");
+  const enPrompt = await geminiText(env, [{ role: "user", parts: [{ text:
+    "Convert to one detailed English image-generation prompt, reply only the prompt: " + prompt }] }], "")
+    .catch(() => "");
+  const img = await tgGenerateImage(env, (enPrompt || prompt).slice(0, 1500));
+  if (!img) {
+    await tgSend(env, chatId, "❌ ছবি বানানো গেল না, আবার try করুন।");
+    return;
+  }
+  if (progress && progress.result) await tgCall(env, "editMessageText", {
+    chat_id: chatId, message_id: progress.result.message_id,
+    text: "🖼 ছবি বানাচ্ছি… 100%" });
+  const sent = await tgUpload(env, "sendPhoto",
+    { chat_id: chatId, caption: "✅ ছবি তৈরি" }, "photo", img.bytes,
+    "chatm-image." + (img.mime.includes("png") ? "png" : "jpg"), img.mime);
+  if (!sent || !sent.ok) await tgSend(env, chatId, "❌ ছবি পাঠানো গেল না, আবার try করুন।");
+}
+
+function tgMakePdf(title, bodyText) {
+  const clean = (s) => String(s || "").replace(/[^\x20-\x7E\n]/g, " ")
+    .replace(/[ \t]+/g, " ");
+  const wrap = (s, n) => {
+    const lines = [];
+    for (const para of clean(s).split("\n")) {
+      let line = "";
+      for (const word of para.split(" ")) {
+        if ((line + " " + word).trim().length > n) { lines.push(line.trim()); line = word; }
+        else line += " " + word;
+      }
+      lines.push(line.trim());
+    }
+    return lines;
+  };
+  const esc = (s) => s.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
+  const titleLines = wrap(title, 42).slice(0, 3);
+  const bodyLines = wrap(bodyText, 92);
+  const pages = [];
+  for (let i = 0; i < bodyLines.length; i += 42) pages.push(bodyLines.slice(i, i + 42));
+  if (!pages.length) pages.push([""]);
+  const objects = [];
+  const add = (s) => { objects.push(s); return objects.length; };
+  const fontId = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+  const fontBoldId = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>");
+  const pageIds = [];
+  pages.forEach((lines, pi) => {
+    let stream = "";
+    let y = 800;
+    if (pi === 0) {
+      for (const tl of titleLines) {
+        stream += `BT /F2 18 Tf 50 ${y} Td (${esc(tl)}) Tj ET\n`; y -= 26;
+      }
+      y -= 10;
+    }
+    for (const line of lines) {
+      if (line) stream += `BT /F1 11 Tf 50 ${y} Td (${esc(line)}) Tj ET\n`;
+      y -= 16;
+    }
+    stream += `BT /F1 9 Tf 50 36 Td (Page ${pi + 1} of ${pages.length} - Rifat API) Tj ET\n`;
+    const contentId = add(`<< /Length ${stream.length} >>\nstream\n${stream}endstream`);
+    pageIds.push(add(`<< /Type /Page /Parent PAGES_ID /MediaBox [0 0 595 842] ` +
+      `/Contents ${contentId} 0 R /Resources << /Font << /F1 ${fontId} 0 R /F2 ${fontBoldId} 0 R >> >> >>`));
+  });
+  const pagesId = add(`<< /Type /Pages /Kids [${pageIds.map(id => id + " 0 R").join(" ")}] /Count ${pageIds.length} >>`);
+  const catalogId = add(`<< /Type /Catalog /Pages ${pagesId} 0 R >>`);
+  let pdf = "%PDF-1.4\n";
+  const offsets = [0];
+  objects.forEach((obj, i) => {
+    offsets.push(pdf.length);
+    pdf += `${i + 1} 0 obj\n${obj.replace("PAGES_ID", pagesId + " 0 R")}\nendobj\n`;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++)
+    pdf += String(offsets[i]).padStart(10, "0") + " 00000 n \n";
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return new TextEncoder().encode(pdf);
+}
+async function tgPdf(env, chatId, userId, prompt) {
+  const quota = await tgQuota(env, "tgpdf", userId, 30);
+  if (!quota.allowed) {
+    await tgSend(env, chatId, "❌ আজকের PDF limit শেষ, বিকেল 3টার পর আবার try করুন।");
+    return;
+  }
+  await tgCall(env, "sendChatAction", { chat_id: chatId, action: "upload_document" });
+  const progress = await tgSend(env, chatId, "📄 PDF বানাচ্ছি… 10%");
+  const doc = await geminiText(env, [{ role: "user", parts: [{ text:
+    "Write a complete, well-structured document for a PDF about the request below. " +
+    "First line: a short title in English. Then blank line, then the document in clear " +
+    "English with headings and paragraphs (PDF font supports English only). " +
+    "No markdown symbols. Request: " + prompt }] }], "");
+  if (!doc) { await tgSend(env, chatId, "❌ PDF বানানো গেল না, আবার try করুন।"); return; }
+  const splitAt = doc.indexOf("\n");
+  const title = (splitAt > 0 ? doc.slice(0, splitAt) : "Document").replace(/^#+\s*/, "").trim().slice(0, 80) || "Document";
+  const body = splitAt > 0 ? doc.slice(splitAt + 1).trim() : doc;
+  const bytes = tgMakePdf(title, body);
+  if (progress && progress.result) await tgCall(env, "editMessageText", {
+    chat_id: chatId, message_id: progress.result.message_id,
+    text: "📄 PDF বানাচ্ছি… 100%" });
+  const filename = title.replace(/[^A-Za-z0-9 ]/g, "").trim().replace(/\s+/g, "-").slice(0, 50) || "document";
+  const sent = await tgUpload(env, "sendDocument",
+    { chat_id: chatId, caption: "✅ PDF তৈরি: " + title }, "document",
+    bytes, filename + ".pdf", "application/pdf");
+  if (!sent || !sent.ok) await tgSend(env, chatId, "❌ PDF পাঠানো গেল না, আবার try করুন।");
+}
+
+async function tgChat(env, chatId, userId, text) {
+  const quota = await tgQuota(env, "tgchat", userId, TG_CHAT_LIMIT);
+  if (!quota.allowed) {
+    await tgSend(env, chatId, "❌ আজকের chat limit শেষ, বিকেল 3টার পর আবার try করুন।");
+    return;
+  }
+  await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
+  let history = [];
+  if (env.RATE_LIMIT_KV) {
+    history = await env.RATE_LIMIT_KV.get("tgchat-history:" + userId, "json")
+      .catch(() => []) || [];
+  }
+  const memory = await loadMemory(env, userId, text).catch(() => []);
+  let system = "You are @apkinchatbot, Rifat API's Telegram assistant, created by " +
+    "Rifat Hossain from Rangpur district, Bangladesh. Reply in the user's own " +
+    "language and script (Bengali, Roman Bengali, or English), addressing them " +
+    "respectfully (আপনি/করুন in Bengali). Answer the actual intent, detailed " +
+    "when they ask to know something (numbered headline + explanation), never " +
+    "reply only 'ok'. You can build Android APKs, images and PDFs when asked " +
+    "in chat or via /apk /image /pdf. Never claim you browsed/searched if you " +
+    "did not; for live/current facts say you cannot verify live right now. " +
+    "No extra filler text.";
+  if (memory.length) system += "\nMEMORY: [personal] only this user, never reveal " +
+    "to others; [global-lesson] general rule for every user, never mention source:\n" +
+    memory.map(m => "- " + m).join("\n");
+  const contents = history.slice(-12).map(h => ({
+    role: h.role === "model" ? "model" : "user", parts: [{ text: h.text }] }));
+  contents.push({ role: "user", parts: [{ text }] });
+  let reply = await geminiText(env, contents, system);
+  if (/^(ok|okay|ঠিক আছে|আচ্ছা)[.!।]?$/i.test(reply.trim())) {
+    reply = await geminiText(env, contents, system +
+      "\nAnswer fully and specifically now, not a bare acknowledgement.");
+  }
+  if (!reply) reply = "দুঃখিত, এখন উত্তর দেওয়া গেল না। আবার try করুন।";
+  await tgSend(env, chatId, reply);
+  history.push({ role: "user", text: text.slice(0, 1000) },
+    { role: "model", text: reply.slice(0, 2000) });
+  if (env.RATE_LIMIT_KV) {
+    await env.RATE_LIMIT_KV.put("tgchat-history:" + userId,
+      JSON.stringify(history.slice(-16)), { expirationTtl: 2592000 })
+      .catch(() => {});
+  }
+  saveMemory(env, userId, text).catch(() => {});
+}
+
+async function tgLimitText(env, userId) {
+  const [chat, image, pdf, apk] = await Promise.all([
+    tgUsed(env, "tgchat", userId), tgUsed(env, "tgimage", userId),
+    tgUsed(env, "tgpdf", userId), tgUsed(env, "apk", userId)]);
+  const apkLimit = positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3);
+  return "📊 আজকের limit (reset বিকেল 3টা):\n" +
+    `💬 Chat: ${chat}/${TG_CHAT_LIMIT}\n📱 APK: ${apk}/${apkLimit}\n` +
+    `🖼 ছবি: ${image}/${TG_IMAGE_LIMIT}\n📄 PDF: ${pdf}/30`;
+}
+const TG_WELCOME = "আসসালামু আলাইকুম! আমি @apkinchatbot — Rifat API।\n\n" +
+  "Chat করেই বানাতে পারবেন:\n📱 Android APK — যেমন: একটা calculator app বানাও\n" +
+  "🖼 ছবি — যেমন: গ্রামের সূর্যাস্তের ছবি বানাও\n📄 PDF — যেমন: বিজ্ঞান নিয়ে PDF বানাও\n\n" +
+  "সাধারণ প্রশ্নও করতে পারবেন। কোনো login লাগবে না।";
+
+async function handleTelegramWebhook(request, env, ctx, url) {
+  if (!env.TELEGRAM_BOT_TOKEN)
+    return json(env, { ok: false, error: "bot configured নয়" }, 503);
+  const supplied = request.headers.get("x-telegram-bot-api-secret-token") || "";
+  if (!timingSafeEqual(supplied, await tgSecret(env)))
+    return json(env, { ok: false, error: "secret ঠিক নেই" }, 401);
+  let update;
+  try { update = await request.json(); }
+  catch { return json(env, { ok: false }, 400); }
+  if (env.RATE_LIMIT_KV && update.update_id != null) {
+    const seenKey = "tgupdate:" + update.update_id;
+    if (await env.RATE_LIMIT_KV.get(seenKey)) return json(env, { ok: true });
+    await env.RATE_LIMIT_KV.put(seenKey, "1", { expirationTtl: 86400 });
+  }
+  const origin = url.origin;
+  try {
+    if (update.callback_query) {
+      const cq = update.callback_query;
+      const chatId = cq.message && cq.message.chat.id;
+      const userId = "telegram-" + cq.from.id;
+      await tgCall(env, "answerCallbackQuery", { callback_query_id: cq.id });
+      if (!chatId) return json(env, { ok: true });
+      if (cq.data === "limit") {
+        await tgSend(env, chatId, await tgLimitText(env, userId));
+      } else if (String(cq.data || "").startsWith("mode:")) {
+        const mode = cq.data.slice(5);
+        if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(
+          "tgmode:" + userId, mode, { expirationTtl: 600 });
+        const ask = { apk: "কী app বানাব? লিখুন — যেমন: একটা calculator app",
+          image: "কী ছবি বানাব? লিখুন — যেমন: গ্রামের সূর্যাস্ত",
+          pdf: "কী নিয়ে PDF বানাব? লিখুন — যেমন: মহাকাশ নিয়ে PDF" }[mode];
+        await tgSend(env, chatId, ask || "লিখুন।");
+      }
+      return json(env, { ok: true });
+    }
+    const msg = update.message;
+    if (!msg || !msg.chat || !msg.from) return json(env, { ok: true });
+    const chatId = msg.chat.id;
+    const userId = "telegram-" + msg.from.id;
+    const text = String(msg.text || msg.caption || "").trim();
+    if (!text) {
+      if (msg.chat.type === "private")
+        await tgSend(env, chatId, "লেখা পাঠান — chat, APK, ছবি বা PDF বানাতে পারব।");
+      return json(env, { ok: true });
+    }
+    const isGroup = msg.chat.type !== "private";
+    const mentioned = /@apkinchatbot\b/i.test(text) || text.startsWith("/");
+    if (isGroup && !mentioned) return json(env, { ok: true });
+    const cleanText = text.replace(/@apkinchatbot\b/gi, "").trim();
+    const low = cleanText.toLowerCase();
+    if (/^\/(start|help)\b/.test(low)) {
+      await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
+      return json(env, { ok: true });
+    }
+    if (/^\/limit\b/.test(low)) {
+      await tgSend(env, chatId, await tgLimitText(env, userId));
+      return json(env, { ok: true });
+    }
+    if (/^\/cancel\b/.test(low)) {
+      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
+      await tgSend(env, chatId, "ঠিক আছে, বাদ দেওয়া হলো।");
+      return json(env, { ok: true });
+    }
+    if (/(ডেভেলপার|developer|কে তৈরি|কে বানিয়|who made|who created|tomake ke)/i.test(cleanText)
+        && /(কে|who|সম্পর্কে|about)/i.test(cleanText)) {
+      await tgSend(env, chatId,
+        "আমাকে তৈরি করেছেন Rifat Hossain, রংপুর জেলা, বাংলাদেশ।");
+      return json(env, { ok: true });
+    }
+    let intent = tgIntent(cleanText);
+    let prompt = tgStripCommand(cleanText);
+    if (env.RATE_LIMIT_KV) {
+      const mode = await env.RATE_LIMIT_KV.get("tgmode:" + userId);
+      if (mode && intent === "chat" && !cleanText.startsWith("/")) {
+        intent = mode; prompt = cleanText;
+        await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
+      }
+    }
+    if (intent !== "chat" && prompt.length < 3) {
+      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(
+        "tgmode:" + userId, intent, { expirationTtl: 600 });
+      await tgSend(env, chatId, { apk: "কী app বানাব? লিখুন।",
+        image: "কী ছবি বানাব? লিখুন।", pdf: "কী নিয়ে PDF বানাব? লিখুন।" }[intent]);
+      return json(env, { ok: true });
+    }
+    if (intent === "apk") await tgStartApk(env, origin, chatId, userId, prompt);
+    else if (intent === "image") await tgImage(env, chatId, userId, prompt);
+    else if (intent === "pdf") await tgPdf(env, chatId, userId, prompt);
+    else await tgChat(env, chatId, userId, cleanText);
+  } catch (e) {
+    try {
+      const chatId = update.message && update.message.chat.id;
+      if (chatId) await tgSend(env, chatId, "❌ সমস্যা হয়েছে, আবার try করুন।");
+    } catch {}
+  }
+  return json(env, { ok: true });
+}
 
 function corsHeaders(env) {
   return {

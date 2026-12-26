@@ -47,3 +47,11 @@ GET /v1/me -> {"apkLimitPerDay":3,"apkUsedToday":1,"remaining":2}
 Cloudflare chatm-server > Settings > Variables and secrets-এ secret যোগ:
 `GITHUB_TOKEN` = fine-grained PAT (শুধু chatm-social repo, Actions: write)।
 এটা ছাড়া build endpoint 503 দেবে, বাকি API চলবে।
+
+## Telegram bot @apkinchatbot
+Webhook: `POST /telegram/webhook` (secret_token server-এ derived)।
+Setup/status (admin X-App-Token): `POST /telegram/setup`, `GET /telegram/status`।
+Bot-এ: chat, `/apk`, `/image`, `/pdf`, `/limit` — login ছাড়া, প্রতি user আলাদা
+limit (chat 500, APK 3, ছবি 30, PDF 30; reset বিকেল 3টা) আর আলাদা memory/history।
+APK build percentage message edit হয়ে বাড়ে (cron প্রতি মিনিটে check), তৈরি হলে
+APK file bot-এই আসে।
