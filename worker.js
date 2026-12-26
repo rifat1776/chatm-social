@@ -1224,7 +1224,7 @@ async function handleBotApi(request,env,ctx,url){
       +"release-quality app like a top Play Store app, in ONE complete MainActivity.java file. "
       +"Plain Java, package "+pkg+", extends android.app.Activity, NO AndroidX, NO external "
       +"libraries, NO internet use, build all UI in code. Reply ONLY Java code, no markdown "
-      +"fences, 350-650 lines of complete code (never a tiny stub). App name: "+appName+".\n"
+      +"fences, 320-500 lines of complete code (never a tiny stub). App name: "+appName+".\n"
       +"DESIGN (mandatory): modern design system in code - harmonious color palette chosen for "
       +"this app type (primary, accent, background, surface, text colors as constants), "
       +"gradient header with app title and subtitle, rounded cards (GradientDrawable corner "
@@ -1281,7 +1281,11 @@ async function handleBotApi(request,env,ctx,url){
       +"effectively final (use final locals or fields); no duplicate method/variable "
       +"names; check every brace, parenthesis and semicolon; onCreate calls "
       +"setContentView exactly once; do not call methods that do not exist on Android "
-      +"API 24-34 classes; prefer simple, certain APIs over clever ones.";
+      +"API 24-34 classes; prefer simple, certain APIs over clever ones. "
+      +"Parser/evaluator state (pos, ch, str, accumulator) MUST be instance "
+      +"fields, never mutable locals captured by anonymous inner classes or "
+      +"lambdas - that is the most common compile failure; double-check every "
+      +"variable used inside a click listener is a field or final.";
     let source="";
     // Fast model first: helium code লিখতে 25s timeout পেরিয়ে যায়।
     const codeAttempts=[];
@@ -1296,20 +1300,20 @@ async function handleBotApi(request,env,ctx,url){
       // strong model (Hydrogen/Helium, medium thinking) প্রথমে, weak
       // Flash-Lite শুধু শেষ fallback। আগে Flash-Lite আগে থাকায় app
       // দুর্বল হতো। আলাদা project-এর key ব্যবহার (quota আলাদা)।
-      if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],60000,"medium"]);
-      if(keys[2]) codeAttempts.push(["gemini-helium",keys[2],60000,"medium"]);
-      if(keys[3]) codeAttempts.push(["gemini-3.8-flash",keys[3],45000,"low"]);
+      if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],50000,"low"]);
+      if(keys[2]) codeAttempts.push(["gemini-helium",keys[2],50000,"low"]);
+      if(keys[3]) codeAttempts.push(["gemini-3.8-flash",keys[3],35000,"low"]);
       if(keys[4]) codeAttempts.push(["gemini-3.5-flash-lite",keys[4],30000,"low"]);
     }else{
       if(keys[0]) codeAttempts.push(["gemini-4-hydrogen",keys[0],14000,"low"]);
       for(const key of keys.slice(2,4)) codeAttempts.push(["gemini-3.5-flash-lite",key,10000,"low"]);
     }
-    const codeDeadline=Date.now()+(longCodegen?175000:24000);
+    const codeDeadline=Date.now()+(longCodegen?125000:24000);
     // Quality gate: ছোট/stub code গ্রহণ নয়; দুর্বল হলে পরের strong
     // model আবার লিখবে, সেরাটা fallback হিসেবে থাকবে।
     const qualityScore=(t)=>{
       let sc=0; const lines=t.split("\n").length;
-      if(lines>=350)sc+=3; else if(lines>=250)sc+=2; else if(lines>=170)sc+=1;
+      if(lines>=300)sc+=3; else if(lines>=220)sc+=2; else if(lines>=170)sc+=1;
       if(/GradientDrawable/.test(t))sc+=2;
       if(/SharedPreferences/.test(t))sc+=1;
       if(/contentDescription|setContentDescription/.test(t))sc+=1;
@@ -1317,7 +1321,7 @@ async function handleBotApi(request,env,ctx,url){
       if(/ScrollView|ListView|RecyclerView|GridLayout|TableLayout/.test(t))sc+=1;
       if((t.match(/setOnClickListener/g)||[]).length>=4)sc+=1;
       if(/Toast|Snackbar|AlertDialog/.test(t))sc+=1;
-      return sc; // >=7 professional
+      return sc; // >=6 professional
     };
     let bestSource="",bestScore=-1,codeModel="";
     for(const [model,key,timeoutMs,think] of codeAttempts){
@@ -1349,9 +1353,11 @@ async function handleBotApi(request,env,ctx,url){
             if(pend&&pend.phase==="codegen"){
               pend.lastPercent=Math.max(pend.lastPercent||2,pct); pend.lastStage=stage;
               await env.RATE_LIMIT_KV.put("tgpending:"+reqBuildId,JSON.stringify(pend),{expirationTtl:3600}).catch(()=>{});
-              if(pend.chatId&&pend.messageId&&env.TELEGRAM_BOT_TOKEN)
+              if(pend.chatId&&pend.messageId&&env.TELEGRAM_BOT_TOKEN){
+                await tgTyping(env,pend.chatId,"typing");
                 await tgCall(env,"editMessageText",{chat_id:pend.chatId,message_id:pend.messageId,
                   text:tgProgressText(pend.appName||appName,pend.lastPercent,stage)}).catch(()=>{});
+              }
             }
           }
         }
@@ -1361,7 +1367,7 @@ async function handleBotApi(request,env,ctx,url){
           && (text.match(/\{/g)||[]).length===(text.match(/\}/g)||[]).length){
           const sc=qualityScore(text);
           if(sc>bestScore){bestScore=sc;bestSource=text;codeModel=model;}
-          if(sc>=7){ source=text; break; }
+          if(sc>=6){ source=text; break; }
           // দুর্বল code: strong model দিয়ে আবার; সময় শেষ হলে সেরাটাই যাবে।
         }
       }catch{}
@@ -1779,6 +1785,13 @@ const tgSleep=(ms)=>new Promise(r=>setTimeout(r,ms));
 function tgProgressText(appName,percent,stage){
   return `📱 ${appName} বানাচ্ছি… ${percent}%\n${stage||"Build চলছে"}\n⏳ তৈরি না হওয়া পর্যন্ত কোনো message পাঠাবেন না। তৈরি হলে APK file এখানেই পাঠাব।`;
 }
+// Telegram chat action ~৫ সেকেন্ড থাকে, তাই build চলাকালীন বারবার
+// পাঠাতে হয়: codegen-এ "typing", APK upload-এর আগে "upload_document"।
+async function tgTyping(env, chatId, action) {
+  if (!chatId || !env.TELEGRAM_BOT_TOKEN) return;
+  await tgCall(env, "sendChatAction",
+    { chat_id: chatId, action: action || "typing" }).catch(() => {});
+}
 async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
   const appName = (job && job.appName) || tgAppName(prompt);
@@ -1864,15 +1877,16 @@ async function tgCheckOne(env, origin, rec) {
   }
   if (rec.phase === "codegen") {
     const started = rec.codegenStarted || rec.created || 0;
-    if (Date.now() - started < 200000) {
+    if (Date.now() - started < 150000) {
       // Streaming codegen-এর আসল percent/stage message-এ দেখাও।
+      await tgTyping(env, rec.chatId, "typing");
       if (rec.messageId && rec.lastPercent)
         await tgCall(env, "editMessageText", { chat_id: rec.chatId,
           message_id: rec.messageId,
           text: tgProgressText(rec.appName, rec.lastPercent,
             rec.lastStage || "App code বানাচ্ছি") }).catch(() => {});
       return false;
-    } // strong-model code-gen চলছে (175s পর্যন্ত)
+    } // strong-model code-gen চলছে (125s পর্যন্ত)
     // Code-gen আটকে গেছে (waitUntil cancel): queue-তে resume job বসাও,
     // পরের cron সেটা একই buildId/message-এ আবার চালাবে। 3 বার ব্যর্থ
     // হলে তবেই user-কে fail জানানো হবে — নীরবে হারিয়ে যাবে না।
@@ -1909,6 +1923,7 @@ async function tgCheckOne(env, origin, rec) {
     if (rec.messageId) await tgCall(env, "editMessageText", {
       chat_id: rec.chatId, message_id: rec.messageId,
       text: `📱 ${rec.appName} বানানো শেষ… 100%` });
+    await tgTyping(env, rec.chatId, "upload_document");
     const caption = `✅ ${rec.appName} তৈরি। Install করতে file-এ tap করুন।`;
     let doc = await tgCall(env, "sendDocument", {
       chat_id: rec.chatId, document: data.apkUrl, caption });
@@ -1971,6 +1986,8 @@ async function tgCheckOne(env, origin, rec) {
       await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId); }
     return true;
   }
+  await tgTyping(env, rec.chatId,
+    (data.percent || 0) >= 88 ? "upload_document" : "typing");
   const percent = Math.max(rec.lastPercent || 2, data.percent || 40);
   const stage = data.stage || rec.lastStage || "Build চলছে";
   if (rec.messageId && (percent !== rec.lastPercent || stage !== rec.lastStage)) {
@@ -1988,7 +2005,7 @@ async function tgCheckOne(env, origin, rec) {
 async function tgWatchBuild(env, origin, rec) {
   for (let i = 0; i < 6; i++) { // waitUntil 30s-এর মধ্যে; বাকি cron
     if (await tgCheckOne(env, origin, rec).catch(() => false)) return;
-    await tgSleep(4000);
+    await tgSleep(2000);
   }
 }
 // Cron (প্রতি মিনিট) থেকে: মিনিটজুড়ে ~৫ সেকেন্ড পরপর সব pending check,
@@ -2003,11 +2020,11 @@ async function tgCheckPending(env, origin) {
     const rec = await env.RATE_LIMIT_KV.get(k.name, "json").catch(() => null);
     if (rec) active.push(rec);
   }
-  for (let round = 0; round < 10 && active.length; round++) {
+  for (let round = 0; round < 25 && active.length; round++) {
     const results = await Promise.all(active.map(rec =>
       tgCheckOne(env, origin, rec).catch(() => false)));
     active = active.filter((_, i) => !results[i]);
-    if (active.length && round < 9) await tgSleep(4000);
+    if (active.length && round < 24) await tgSleep(2000);
   }
 }
 
