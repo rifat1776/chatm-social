@@ -396,6 +396,7 @@ async function runLiveSession(client, env, keys, voice, lang, userId, memory) {
       const onMsg = (ev) => {
         let msg; try { msg = JSON.parse(typeof ev.data === "string" ? ev.data
           : new TextDecoder().decode(ev.data)); } catch { return; }
+        sendJson({ type: "trying", model, keys: Object.keys(msg || {}) });
         if (msg.setupComplete && !done) { done = true; clearTimeout(timer); resolve(true); }
       };
       const onClose = (ev) => {
