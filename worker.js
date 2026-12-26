@@ -43,12 +43,12 @@ const CLOUDFLARE_MODEL_ID = "cloudflare"; // app model picker-এর id
 
 // ChatM Social-এর Auto router-এর সঙ্গে হুবহু একই chain (GeminiClient.AUTO_CHAIN)
 const AUTO_CHAIN = [
-  "gemini-helium",
   "gemini-3.5-flash-lite",
-  "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite",
+  "gemini-helium",
   "gemini-3.8-flash",
   "gemini-3.6-flash",
-  "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
 ];
 
 // Settings-এ manually বেছে নেওয়া যায় এমন model-ও allowlist-এ আছে।
@@ -99,6 +99,9 @@ export default {
         workersAiConfigured: Boolean(env.AI),
         dailyLimitPerIp: DEFAULT_DAILY_LIMIT,
         limitReset: "Asia/Dhaka 3pm",
+        fast: true,
+        streaming: true,
+        fastestModel: AUTO_CHAIN[0],
       });
     }
 
@@ -179,7 +182,7 @@ async function handleChat(request, env, ctx) {
     return json(env, { ok: false, error: "contents array লাগবে" }, 400);
   }
 
-  const limit = await consumeDailyQuota(request, env, "chat");
+  const limit = await consumeDailyQuota(request, env, "chat", undefined, ctx);
   if (!limit.allowed) {
     return json(env, {
       ok: false,
@@ -193,7 +196,7 @@ async function handleChat(request, env, ctx) {
     });
   }
 
-  const stream = payload.stream === true;
+  const stream = payload.stream !== false;
   if (modelInput === CLOUDFLARE_MODEL_ID) {
     const cf = await callWorkersAiChat(env, geminiRequest, stream, limit);
     if (cf) return cf;
@@ -224,6 +227,7 @@ async function handleChat(request, env, ctx) {
         upstream.headers.get("content-type") || (stream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8"),
       );
       headers.set("cache-control", "no-store");
+      headers.set("x-accel-buffering", "no");
       // Streaming হলে body সরাসরি pass-through; app আগের মতোই SSE পড়বে।
       return new Response(upstream.body, { status: upstream.status, headers });
     }
@@ -296,6 +300,7 @@ function callGemini(apiKey, model, body, stream) {
       "x-goog-api-key": apiKey,
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(25000),
   });
 }
 
@@ -329,7 +334,7 @@ function timingSafeEqual(a, b) {
  * count সামান্য কম ধরা পড়তে পারে। ছোট app-এর জন্য এটা যথেষ্ট;
  * কঠোর limit লাগলে Durable Object ব্যবহার করতে হবে।
  */
-async function consumeDailyQuota(request, env, kind = "chat", limitOverride) {
+async function consumeDailyQuota(request, env, kind = "chat", limitOverride, ctx) {
   const limit = limitOverride || Math.max(DEFAULT_DAILY_LIMIT, positiveInt(env.DAILY_LIMIT_PER_IP, DEFAULT_DAILY_LIMIT));
   if (!env.RATE_LIMIT_KV) {
     return { allowed: true, limit, used: 0, kvMissing: true };
@@ -347,8 +352,8 @@ async function consumeDailyQuota(request, env, kind = "chat", limitOverride) {
   }
 
   const used = current + 1;
-  // দুই দিন পর নিজে মুছে যাবে, পুরোনো count জমবে না।
-  await env.RATE_LIMIT_KV.put(key, String(used), { expirationTtl: 2 * 24 * 60 * 60 });
+  const put = env.RATE_LIMIT_KV.put(key, String(used), { expirationTtl: 2 * 24 * 60 * 60 });
+  if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put;
   return { allowed: true, limit, used };
 }
 
@@ -449,7 +454,7 @@ async function handleImage(request, env, ctx) {
     return json(env, { ok: false, error: "prompt অনেক বড়" }, 413);
   }
   const limit = await consumeDailyQuota(request, env, "image",
-    positiveInt(env.IMAGE_DAILY_LIMIT_PER_IP, 30));
+    positiveInt(env.IMAGE_DAILY_LIMIT_PER_IP, 30), ctx);
   if (!limit.allowed) {
     return json(env, { ok: false, error: "আজকের ছবির limit শেষ, কাল আবার try করো",
       limit: limit.limit, used: limit.used }, 429);
