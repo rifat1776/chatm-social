@@ -128,7 +128,7 @@ export default {
         telegramWebhook: "/telegram/webhook",
         telegramAckFast: true,
         telegramQueueResume: true,
-        telegramStuckGuard: true,
+        telegramStuckGuard: true, telegramQueue: Boolean(env.TG_QUEUE),
         cronHeartbeatAgeSec: hb ? Math.round((Date.now() - hb) / 1000) : null,
       });
     }
@@ -229,6 +229,21 @@ export default {
       await Promise.all([tgProcessQueue(env, origin).catch(() => {}),
         tgCheckPending(env, origin).catch(() => {})]);
     })());
+  },
+
+  // Cloudflare Queues consumer: waitUntil-এর 30s সীমা নেই (consumer
+  // invocation 15 মিনিট পর্যন্ত), তাই লম্বা AI code-gen এখানে নিরাপদ।
+  // Webhook শুধু queue-তে দিয়ে সঙ্গে সঙ্গে ack করে (Telegram retry নয়)।
+  async queue(batch, env, ctx) {
+    const origin = "https://chatm-server.rifathossainraa17.workers.dev";
+    for (const msg of batch.messages) {
+      try {
+        const { update, job } = msg.body || {};
+        if (update) await processTelegramUpdate(env, ctx, origin, update,
+          { ...(job || {}), viaQueue: true });
+        msg.ack();
+      } catch { msg.retry({ delaySeconds: 30 }); }
+    }
   },
 };
 
@@ -1258,9 +1273,16 @@ async function handleBotApi(request,env,ctx,url){
     // পেরিয়ে যেত, user 2%-এ আটকে থাকত। তারপর fast Flash-Lite।
     // Fast model আগে: Hydrogen আগে দিলে 2%-এ আটকে webhook/cron timeout
     // হয়ে যেত। Flash-Lite সাধারণত কয়েক সেকেন্ডে code দেয়।
-    for(const key of geminiKeys(env).slice(0,2)) codeAttempts.push(["gemini-3.5-flash-lite",key,12000]);
-    if(geminiKeys(env)[0]) codeAttempts.push(["gemini-4-hydrogen",geminiKeys(env)[0],12000]);
-    const codeDeadline=Date.now()+24000;
+    const longCodegen=Boolean(body.longCodegen&&auth.admin);
+    if(longCodegen){
+      // Queue consumer/cron-এ waitUntil 30s সীমা নেই: বেশি সময় দেওয়া যায়।
+      for(const key of geminiKeys(env).slice(0,2)) codeAttempts.push(["gemini-3.5-flash-lite",key,25000]);
+      if(geminiKeys(env)[0]) codeAttempts.push(["gemini-4-hydrogen",geminiKeys(env)[0],40000]);
+    }else{
+      for(const key of geminiKeys(env).slice(0,2)) codeAttempts.push(["gemini-3.5-flash-lite",key,12000]);
+      if(geminiKeys(env)[0]) codeAttempts.push(["gemini-4-hydrogen",geminiKeys(env)[0],12000]);
+    }
+    const codeDeadline=Date.now()+(longCodegen?100000:24000);
     for(const [model,key,timeoutMs] of codeAttempts){
       if(Date.now()>codeDeadline) break;
       try{
@@ -1721,7 +1743,8 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
   }
   const { status, data } = await tgInternalApi(env, origin, "/v1/apk/build",
     "POST", userId, { prompt, appName, userId,
-      buildId: earlyBuildId || undefined });
+      buildId: earlyBuildId || undefined,
+      longCodegen: Boolean(job && (job.viaQueue || job.attempts)) });
   if (!data.ok) {
     if (earlyBuildId && env.RATE_LIMIT_KV) {
       await env.RATE_LIMIT_KV.delete("tgbuilding:" + userId).catch(() => {});
@@ -2144,6 +2167,12 @@ async function handleTelegramWebhook(request, env, ctx, url) {
   if (env.RATE_LIMIT_KV)
     await env.RATE_LIMIT_KV.put(jobKey, JSON.stringify(job),
       { expirationTtl: 3600 }).catch(() => {});
+  if (env.TG_QUEUE && typeof env.TG_QUEUE.send === "function") {
+    try {
+      await env.TG_QUEUE.send({ update, job });
+      return json(env, { ok: true });
+    } catch {} // queue fail হলে নিচের waitUntil + KV cron backup
+  }
   const work = (async () => {
     try { await processTelegramUpdate(env, ctx, origin, update, job); }
     finally {

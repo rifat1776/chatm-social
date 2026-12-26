@@ -41,3 +41,14 @@ binding = "AI"
 # Telegram bot pending APK check (percentage + file delivery)
 [triggers]
 crons = ["* * * * *"]
+
+# Telegram bot long AI code-gen queue (waitUntil 30s সীমা এড়াতে)
+[[queues.producers]]
+binding = "TG_QUEUE"
+queue = "chatm-telegram-jobs"
+
+[[queues.consumers]]
+queue = "chatm-telegram-jobs"
+max_batch_size = 1
+max_batch_timeout = 5
+max_retries = 3
