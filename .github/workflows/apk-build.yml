@@ -6,6 +6,11 @@ on:
       build_id: { required: true, type: string }
       app_name: { required: true, type: string }
       source_b64: { required: true, type: string }
+      package_name: { required: false, type: string, default: "com.chatm.generated" }
+      version_code: { required: false, type: string, default: "1" }
+      version_name: { required: false, type: string, default: "1.0" }
+      key_token: { required: false, type: string, default: "" }
+      server_url: { required: false, type: string, default: "" }
 permissions:
   contents: write
 jobs:
@@ -13,10 +18,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
-      # Runner-এ Java/Android SDK আগেই থাকে; setup-java download বাদ দিয়ে
-      # build দ্রুত করা হয়েছে। প্রতিটা step আলাদা, যাতে bot GitHub Actions-এর
-      # আসল step দেখে real-time percentage দেখাতে পারে।
+      # প্রতিটা app-এর আলাদা package + version + signing key: এক app অন্য
+      # app-এর সঙ্গে install/update-এ কখনো clash করবে না। একই app আবার
+      # বানালে একই package/key, versionCode বেড়ে update হিসেবে install হবে।
       - name: Prepare build tools
+        env:
+          PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
           set -euo pipefail
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
@@ -24,21 +31,73 @@ jobs:
           AJ=$(ls "$SDK"/platforms/*/android.jar | sort -V | tail -1)
           echo "BT=$BT" >> "$GITHUB_ENV"
           echo "AJ=$AJ" >> "$GITHUB_ENV"
-          mkdir -p work/src/com/chatm/generated work/classes work/gen
+          PKG_PATH=$(echo "$PACKAGE_NAME" | tr '.' '/')
+          echo "PKG_PATH=$PKG_PATH" >> "$GITHUB_ENV"
+          mkdir -p "work/src/$PKG_PATH" work/classes work/gen work/res/mipmap-xxxhdpi
           java -version 2>&1 | head -1
       - name: Write app source and manifest
         env:
           APP_NAME: ${{ inputs.app_name }}
           SOURCE_B64: ${{ inputs.source_b64 }}
+          PACKAGE_NAME: ${{ inputs.package_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          VERSION_NAME: ${{ inputs.version_name }}
         run: |
           set -euo pipefail
-          printf '%s' "$SOURCE_B64" | base64 -d > work/src/com/chatm/generated/MainActivity.java
+          printf '%s' "$SOURCE_B64" | base64 -d > "work/src/$PKG_PATH/MainActivity.java"
+          # Professional launcher icon: gradient + app initial, generated per app
+          APP_NAME="$APP_NAME" python3 - <<'PY'
+          import os,struct,zlib,hashlib
+          name=os.environ.get("APP_NAME","A")
+          letter=next((c.upper() for c in name if c.isalpha()),"A")
+          h=hashlib.sha256(name.encode()).digest()
+          c1=(30+h[0]%60,60+h[1]%80,160+h[2]%80); c2=(120+h[3]%100,40+h[4]%60,180+h[5]%60)
+          FONT={"A":[0x7C,0x82,0x82,0xFE,0x82,0x82,0x82],"B":[0xFC,0x82,0x82,0xFC,0x82,0x82,0xFC],
+          "C":[0x7C,0x82,0x80,0x80,0x80,0x82,0x7C],"D":[0xF8,0x84,0x82,0x82,0x82,0x84,0xF8],
+          "E":[0xFE,0x80,0x80,0xF8,0x80,0x80,0xFE],"F":[0xFE,0x80,0x80,0xF8,0x80,0x80,0x80],
+          "G":[0x7C,0x82,0x80,0x9E,0x82,0x82,0x7C],"H":[0x82,0x82,0x82,0xFE,0x82,0x82,0x82],
+          "I":[0x7C,0x10,0x10,0x10,0x10,0x10,0x7C],"J":[0x3E,0x08,0x08,0x08,0x08,0x88,0x70],
+          "K":[0x84,0x88,0x90,0xE0,0x90,0x88,0x84],"L":[0x80,0x80,0x80,0x80,0x80,0x80,0xFE],
+          "M":[0x82,0xC6,0xAA,0x92,0x82,0x82,0x82],"N":[0x82,0xC2,0xA2,0x92,0x8A,0x86,0x82],
+          "O":[0x7C,0x82,0x82,0x82,0x82,0x82,0x7C],"P":[0xFC,0x82,0x82,0xFC,0x80,0x80,0x80],
+          "Q":[0x7C,0x82,0x82,0x82,0x8A,0x84,0x7A],"R":[0xFC,0x82,0x82,0xFC,0x90,0x88,0x84],
+          "S":[0x7C,0x82,0x80,0x7C,0x02,0x82,0x7C],"T":[0xFE,0x10,0x10,0x10,0x10,0x10,0x10],
+          "U":[0x82,0x82,0x82,0x82,0x82,0x82,0x7C],"V":[0x82,0x82,0x82,0x82,0x82,0x44,0x28],
+          "W":[0x82,0x82,0x82,0x92,0xAA,0xC6,0x82],"X":[0x82,0x44,0x28,0x10,0x28,0x44,0x82],
+          "Y":[0x82,0x44,0x28,0x10,0x10,0x10,0x10],"Z":[0xFE,0x04,0x08,0x10,0x20,0x40,0xFE]}
+          rows=FONT.get(letter,FONT["A"]); S=432; scale=34
+          gw,gh=7*scale,7*scale; ox,oy=(S-gw)//2,(S-gh)//2
+          raw=bytearray()
+          for y in range(S):
+              raw.append(0)
+              for x in range(S):
+                  t=(x+y)/(2*S)
+                  r=int(c1[0]+(c2[0]-c1[0])*t); g=int(c1[1]+(c2[1]-c1[1])*t); b=int(c1[2]+(c2[2]-c1[2])*t)
+                  gx,gy=(x-ox)//scale,(y-oy)//scale
+                  if 0<=gx<7 and 0<=gy<7 and rows[gy]>>(6-gx)&1: r,g,b=255,255,255
+                  raw+=bytes((r,g,b,255))
+          def chunk(t,d):
+              c=t+d; return struct.pack(">I",len(d))+c+struct.pack(">I",zlib.crc32(c)&0xffffffff)
+          png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",S,S,8,6,0,0,0))
+          png+=chunk(b"IDAT",zlib.compress(bytes(raw),6))+chunk(b"IEND",b"")
+          open("work/res/mipmap-xxxhdpi/ic_launcher.png","wb").write(png)
+          PY
           cat > work/AndroidManifest.xml <<EOF
           <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.chatm.generated">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="$PACKAGE_NAME"
+              android:versionCode="$VERSION_CODE"
+              android:versionName="$VERSION_NAME">
             <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
-            <application android:label="$APP_NAME" android:theme="@android:style/Theme.Material.Light">
-              <activity android:name=".MainActivity" android:exported="true">
+            <application android:label="$APP_NAME"
+                android:icon="@mipmap/ic_launcher"
+                android:roundIcon="@mipmap/ic_launcher"
+                android:allowBackup="false"
+                android:supportsRtl="true"
+                android:usesCleartextTraffic="false"
+                android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:windowSoftInputMode="adjustResize">
                 <intent-filter><action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/></intent-filter>
               </activity>
@@ -48,7 +107,9 @@ jobs:
       - name: Compile resources
         run: |
           set -euo pipefail
-          "$BT/aapt2" link -o work/base.apk -I "$AJ" --manifest work/AndroidManifest.xml --java work/gen
+          "$BT/aapt2" compile --dir work/res -o work/res.zip
+          "$BT/aapt2" link -o work/base.apk -I "$AJ" --manifest work/AndroidManifest.xml \
+            --java work/gen work/res.zip
       - name: Compile Java code
         run: |
           set -euo pipefail
@@ -65,13 +126,35 @@ jobs:
       - name: Sign APK
         env:
           BUILD_ID: ${{ inputs.build_id }}
+          KEY_TOKEN: ${{ inputs.key_token }}
+          SERVER_URL: ${{ inputs.server_url }}
+          PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
           set -euo pipefail
-          keytool -genkeypair -keystore work/debug.keystore -storepass android -keypass android \
-            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=ChatM,O=ChatM,C=BD" >/dev/null 2>&1
-          "$BT/apksigner" sign --ks work/debug.keystore --ks-pass pass:android \
+          # এই app-এর নিজের signing key: আগে থাকলে server KV থেকে নাও,
+          # না থাকলে নতুন বানিয়ে server-এ জমা রাখো (repo/APK-তে key নয়)।
+          GOT=""
+          if [ -n "$KEY_TOKEN" ] && [ -n "$SERVER_URL" ]; then
+            RESP=$(curl -s -X POST "$SERVER_URL/v1/apk/keystore" \
+              -H 'content-type: application/json' \
+              -d "{\"buildId\":\"$BUILD_ID\",\"token\":\"$KEY_TOKEN\",\"action\":\"get\"}" || true)
+            B64=$(printf '%s' "$RESP" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("keystore_b64") or "")' 2>/dev/null || true)
+            if [ -n "$B64" ]; then printf '%s' "$B64" | base64 -d > work/app.keystore; GOT=1; fi
+          fi
+          if [ -z "$GOT" ]; then
+            keytool -genkeypair -keystore work/app.keystore -storepass android -keypass android \
+              -alias appkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=$PACKAGE_NAME,O=Rifat API,C=BD" >/dev/null 2>&1
+            if [ -n "$KEY_TOKEN" ] && [ -n "$SERVER_URL" ]; then
+              KB64=$(base64 -w0 work/app.keystore)
+              curl -s -X POST "$SERVER_URL/v1/apk/keystore" \
+                -H 'content-type: application/json' \
+                -d "{\"buildId\":\"$BUILD_ID\",\"token\":\"$KEY_TOKEN\",\"action\":\"put\",\"keystore_b64\":\"$KB64\"}" >/dev/null || true
+            fi
+          fi
+          "$BT/apksigner" sign --ks work/app.keystore --ks-pass pass:android \
             --out "apk-$BUILD_ID.apk" work/aligned.apk
+          "$BT/apksigner" verify "apk-$BUILD_ID.apk"
           ls -lh "apk-$BUILD_ID.apk"
       - name: Publish APK asset
         env:
