@@ -1572,14 +1572,14 @@ function tgKeyboard() {
   // Persistent reply buttons: সবসময় নিচে দেখা যাবে।
   return { reply_markup: {
     keyboard: [
-      [{ text: "➕ New Project" }, { text: "📁 Projects" }],
-      [{ text: "📱 APK" }, { text: "🖼 Image" }],
-      [{ text: "📄 PDF" }, { text: "💬 Chat" }],
+      [{ text: "➕ New app project" }, { text: "📁 Projects" }],
+      [{ text: "🖼 Image" }, { text: "📄 PDF" }],
+      [{ text: "💬 Chat" }],
     ],
     resize_keyboard: true, is_persistent: true,
   } };
 }
-const TG_BUTTONS = { "➕ new project": "newproject", "📁 projects": "projects", "📱 apk": "apk", "🖼 image": "image",
+const TG_BUTTONS = { "➕ new app project": "newproject", "➕ new project": "newproject", "📁 projects": "projects", "📱 apk": "apk", "🖼 image": "image",
   "📄 pdf": "pdf", "💬 chat": "chat",
   apk: "apk", image: "image", pdf: "pdf", chat: "chat" };
 const TG_MODE_ASK = { apk: "কী app বানাব? লিখুন — যেমন: একটা calculator app",
@@ -1725,7 +1725,7 @@ async function handleTelegramSetup(request, env, url) {
     { command: "image", description: "ছবি বানান" },
     { command: "pdf", description: "PDF বানান" },
     { command: "projects", description: "আমার project dashboard" },
-    { command: "newproject", description: "নতুন project বানান" },
+    { command: "newproject", description: "নতুন app project বানান" },
     { command: "limit", description: "আজকের limit দেখুন" },
     { command: "help", description: "সাহায্য" },
   ] });
@@ -1892,13 +1892,13 @@ async function tgProjectDashboard(env,chatId,userId){
   const list=await tgProjectList(env,userId);
   const active=await tgActiveProject(env,userId);
   if(!list.length){
-    await tgSend(env,chatId,"📁 এখনো কোনো project নেই।\n➕ New Project চাপুন, নাম দিন, তারপর chat করেই app বানান ও update করুন।",tgKeyboard());
+    await tgSend(env,chatId,"📁 এখনো কোনো project নেই।\n➕ New app project চাপুন, নাম দিন, তারপর chat করেই app বানান ও update করুন।",tgKeyboard());
     return;
   }
   const rows=list.slice().reverse().map(pr=>[{text:(active&&active.id===pr.id?"✅ ":"📁 ")+pr.name+
     (pr.versionName?"  v"+pr.versionName:"")+"  ("+(pr.builds||0)+" build)",
     callback_data:"proj:open:"+pr.id}]);
-  rows.push([{text:"➕ New Project",callback_data:"proj:new"}]);
+  rows.push([{text:"➕ New app project",callback_data:"proj:new"}]);
   if(active) rows.push([{text:"✖ Project বন্ধ করুন ("+active.name+")",callback_data:"proj:close"}]);
   await tgSend(env,chatId,"📁 Project Dashboard\nProject বেছে নিন — প্রতিটার history, code, build আর version আলাদা।",
     {reply_markup:{inline_keyboard:rows}});
@@ -2368,7 +2368,7 @@ async function tgLimitText(env, userId) {
 const TG_WELCOME = "আসসালামু আলাইকুম! আমি @apkinchatbot — Rifat API।\n\n" +
   "Chat করেই বানাতে পারবেন:\n📱 Android APK — যেমন: একটা calculator app বানাও\n" +
   "🖼 ছবি — যেমন: গ্রামের সূর্যাস্তের ছবি বানাও\n📄 PDF — যেমন: বিজ্ঞান নিয়ে PDF বানাও\n\n" +
-  "সাধারণ প্রশ্নও করতে পারবেন। কোনো login লাগবে না।\n\n➕ New Project: আলাদা project বানিয়ে তার ভেতরে app তৈরি/update করুন। 📁 Projects: dashboard।";
+  "সাধারণ প্রশ্নও করতে পারবেন। কোনো login লাগবে না।\n\n➕ New app project: আলাদা project বানিয়ে তার ভেতরে app তৈরি/update করুন। 📁 Projects: dashboard।";
 
 async function handleTelegramWebhook(request, env, ctx, url) {
   if (!env.TELEGRAM_BOT_TOKEN)
