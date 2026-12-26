@@ -1508,7 +1508,7 @@ async function tgInternalApi(env, origin, path, method, userId, body) {
 
 const tgSleep=(ms)=>new Promise(r=>setTimeout(r,ms));
 function tgProgressText(appName,percent,stage){
-  return `📱 ${appName} বানাচ্ছি… ${percent}%\n${stage||"Build চলছে"}\nতৈরি হলে APK file এখানেই পাঠাব।`;
+  return `📱 ${appName} বানাচ্ছি… ${percent}%\n${stage||"Build চলছে"}\n⏳ তৈরি না হওয়া পর্যন্ত কোনো message পাঠাবেন না। তৈরি হলে APK file এখানেই পাঠাব।`;
 }
 async function tgStartApk(env, origin, chatId, userId, prompt, ctx) {
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
@@ -1534,6 +1534,9 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx) {
   if (env.RATE_LIMIT_KV) {
     await env.RATE_LIMIT_KV.put("tgpending:" + data.buildId,
       JSON.stringify(rec), { expirationTtl: 3600 });
+    // Build চলাকালীন user message পাঠালে bot কোনো reply দেবে না।
+    await env.RATE_LIMIT_KV.put("tgbuilding:" + userId, data.buildId,
+      { expirationTtl: 1200 });
   }
   // সঙ্গে সঙ্গে ~৫ সেকেন্ড পরপর আসল step অনুযায়ী update; cron backup থাকবে।
   if (ctx && ctx.waitUntil) ctx.waitUntil(tgWatchBuild(env, origin, rec));
@@ -1575,7 +1578,8 @@ async function tgCheckOne(env, origin, rec) {
       } catch {}
     }
     if (doc && doc.ok) {
-      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete(key);
+      if (env.RATE_LIMIT_KV) { await env.RATE_LIMIT_KV.delete(key);
+        await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId); }
       return true;
     }
     return false; // claim মেয়াদ শেষ হলে cron আবার try করবে
@@ -1585,7 +1589,8 @@ async function tgCheckOne(env, origin, rec) {
     await tgSend(env, rec.chatId,
       "❌ APK বানানো যায়নি" + (data.stage ? " (" + data.stage + ")" : "") +
       ", আবার try করুন।");
-    if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete(key);
+    if (env.RATE_LIMIT_KV) { await env.RATE_LIMIT_KV.delete(key);
+      await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId); }
     return true;
   }
   const percent = Math.max(rec.lastPercent || 2, data.percent || 5);
@@ -1847,6 +1852,9 @@ async function handleTelegramWebhook(request, env, ctx, url) {
       const cq = update.callback_query;
       const chatId = cq.message && cq.message.chat.id;
       const userId = "telegram-" + cq.from.id;
+      if (env.RATE_LIMIT_KV
+          && await env.RATE_LIMIT_KV.get("tgbuilding:" + userId).catch(() => null))
+        return json(env, { ok: true });
       await tgCall(env, "answerCallbackQuery", { callback_query_id: cq.id });
       if (!chatId) return json(env, { ok: true });
       if (cq.data === "check_join") {
@@ -1878,6 +1886,10 @@ async function handleTelegramWebhook(request, env, ctx, url) {
     if (!msg || !msg.chat || !msg.from) return json(env, { ok: true });
     const chatId = msg.chat.id;
     const userId = "telegram-" + msg.from.id;
+    // APK build চলছে: মাঝখানে message এলে কোনো reply নয়, চুপ থাকবে।
+    if (env.RATE_LIMIT_KV
+        && await env.RATE_LIMIT_KV.get("tgbuilding:" + userId).catch(() => null))
+      return json(env, { ok: true });
     const text = String(msg.text || msg.caption || "").trim();
     if (!text) {
       if (msg.chat.type === "private")
