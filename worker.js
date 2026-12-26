@@ -1541,6 +1541,11 @@ async function handleTelegramDebugClear(request, env) {
   if (!env.RATE_LIMIT_KV) return json(env, { ok: false, error: "KV নেই" }, 503);
   let body = {}; try { body = await request.json(); } catch {}
   const keys = Array.isArray(body.keys) ? body.keys : [];
+  // Admin refund: test build-এ user-এর APK limit কেটে গেলে ফেরত দেওয়া যায়।
+  if (typeof body.resetApkUser === "string" && body.resetApkUser) {
+    await env.RATE_LIMIT_KV.delete(
+      `apk:${dhakaDateKey(new Date())}:${body.resetApkUser}`).catch(() => {});
+  }
   const allowed = /^(tgbuilding:|tgqueue:|tgpending:|tgmode:|tgclaim:)/;
   let cleared = 0;
   for (const k of keys.slice(0, 100)) {
@@ -1709,6 +1714,7 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
       messageId: sent && sent.result ? sent.result.message_id : null,
       userId, appName, prompt: String(prompt || "").slice(0, 500),
       created: (prev && prev.created) || Date.now(), phase: "codegen",
+      attempts: (prev && prev.attempts) || 0, codegenStarted: Date.now(),
       lastPercent: Math.max(2, (prev && prev.lastPercent) || 2),
       lastStage: "App code বানাচ্ছি" }), { expirationTtl: 3600 }).catch(() => {});
     await tgSetBuilding(env, userId, earlyBuildId);
@@ -1722,9 +1728,10 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
       await env.RATE_LIMIT_KV.delete("tgpending:" + earlyBuildId).catch(() => {});
     }
     const errText = "❌ " + (data.error || "APK বানানো গেল না, আবার try করুন");
-    if (sent && sent.result) await tgCall(env, "editMessageText", {
+    let edited = null;
+    if (sent && sent.result) edited = await tgCall(env, "editMessageText", {
       chat_id: chatId, message_id: sent.result.message_id, text: errText });
-    else await tgSend(env, chatId, errText);
+    if (!edited || !edited.ok) await tgSend(env, chatId, errText, tgKeyboard());
     return;
   }
   const messageId = sent && sent.result ? sent.result.message_id : null;
@@ -1762,12 +1769,34 @@ async function tgCheckOne(env, origin, rec) {
     if ((fresh.lastPercent || 0) > (rec.lastPercent || 0)) rec = fresh;
   }
   if (rec.phase === "codegen") {
-    if (Date.now() - rec.created < 3 * 60000) return false; // queue resume চালাবে
-    if (!(await tgClaimTerminal(env, rec.buildId))) return false;
-    await tgSend(env, rec.chatId, "❌ APK বানানো যায়নি, আবার try করুন।").catch(() => {});
-    if (env.RATE_LIMIT_KV) { await env.RATE_LIMIT_KV.delete(key);
-      await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId); }
-    return true;
+    const started = rec.codegenStarted || rec.created || 0;
+    if (Date.now() - started < 75000) return false; // code-gen চলছে
+    // Code-gen আটকে গেছে (waitUntil cancel): queue-তে resume job বসাও,
+    // পরের cron সেটা একই buildId/message-এ আবার চালাবে। 3 বার ব্যর্থ
+    // হলে তবেই user-কে fail জানানো হবে — নীরবে হারিয়ে যাবে না।
+    const attempts = (rec.attempts || 0) + 1;
+    if (attempts > 3 || !rec.prompt) {
+      if (!(await tgClaimTerminal(env, rec.buildId))) return false;
+      await tgSend(env, rec.chatId, "❌ APK বানানো যায়নি, আবার try করুন।", tgKeyboard()).catch(() => {});
+      if (env.RATE_LIMIT_KV) { await env.RATE_LIMIT_KV.delete(key);
+        await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId); }
+      return true;
+    }
+    const tgId = Number(String(rec.userId || "").replace("telegram-", "")) || rec.chatId;
+    const jobKey = "tgqueue:resume-" + rec.buildId + "-" + attempts;
+    if (env.RATE_LIMIT_KV) {
+      await env.RATE_LIMIT_KV.put(key, JSON.stringify(
+        { ...rec, attempts, codegenStarted: Date.now() }),
+        { expirationTtl: 3600 }).catch(() => {});
+      await env.RATE_LIMIT_KV.put(jobKey, JSON.stringify({
+        key: jobKey, origin, created: Date.now(), leaseUntil: 0, attempts,
+        buildId: rec.buildId, messageId: rec.messageId, appName: rec.appName,
+        update: { update_id: "resume-" + rec.buildId + "-" + attempts,
+          message: { chat: { id: rec.chatId, type: "private" },
+            from: { id: tgId }, text: rec.prompt } },
+      }), { expirationTtl: 3600 }).catch(() => {});
+    }
+    return false;
   }
   const { data } = await tgInternalApi(env, origin,
     "/v1/apk/status?id=" + encodeURIComponent(rec.buildId), "GET",
@@ -2118,8 +2147,15 @@ async function handleTelegramWebhook(request, env, ctx, url) {
   const work = (async () => {
     try { await processTelegramUpdate(env, ctx, origin, update, job); }
     finally {
-      if (env.RATE_LIMIT_KV)
-        await env.RATE_LIMIT_KV.delete(jobKey).catch(() => {});
+      // Code-gen পর্যায়ে কাজ cancel হলে queue job মুছলে resume আর হবে
+      // না (user 2%-এ আটকে থাকত)। Pending codegen থাকলে queue রাখো,
+      // cron lease শেষে resume করবে।
+      if (env.RATE_LIMIT_KV) {
+        const p = await env.RATE_LIMIT_KV.get(
+          "tgpending:" + job.buildId, "json").catch(() => null);
+        if (!p || p.phase !== "codegen")
+          await env.RATE_LIMIT_KV.delete(jobKey).catch(() => {});
+      }
     }
   })();
   if (ctx && ctx.waitUntil) ctx.waitUntil(work); else await work;
@@ -2210,7 +2246,11 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     // তবে /start /help /cancel restart হিসেবে সবসময় উত্তর পাবে, আর
     // stuck flag (pending নেই/পুরোনো) নিজে থেকে পরিষ্কার হবে।
     const building = await tgBuildingState(env, userId);
-    if (building) {
+    // Queue resume: নিজের codegen build-ই আবার চালানো হচ্ছে, building
+    // flag-এর কারণে সেটা আটকে গেলে build কখনো dispatch হতো না।
+    const resuming = building && job && job.buildId === building.buildId
+      && building.rec.phase === "codegen";
+    if (building && !resuming) {
       if (/^\/(start|help)\b/i.test(text)) {
         await tgSend(env, chatId, tgProgressText(building.rec.appName || "App",
           building.rec.lastPercent || 2, building.rec.lastStage || "Build চলছে"),
