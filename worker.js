@@ -41,7 +41,7 @@ const CF_CHAT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 const GEMINI_IMAGE_MODEL = "gemini-nano-banana-3";
 const CLOUDFLARE_MODEL_ID = "cloudflare"; // app model picker-এর id
-const LIVE_MODELS = ["gemini-4-live", "gemini-3.8-live", "gemini-live-1"];
+const LIVE_MODELS = ["gemini-4-live", "gemini-4-live", "gemini-4-live", "gemini-3.8-live"];
 const LIVE_VOICES = new Set(["Aoede","Kore","Leda","Sulafat","Zephyr","Puck","Charon","Fenrir","Orus"]);
 const LIVE_WS = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
@@ -326,6 +326,9 @@ function liveSetup(model, voice, lang, memory) {
         languageCode: lang,
       },
     },
+    systemInstruction: { parts: [{ text: sys }] },
+    inputAudioTranscription: {},
+    outputAudioTranscription: {},
   }};
 }
 
@@ -389,7 +392,7 @@ async function runLiveSession(client, env, keys, voice, lang, userId, memory) {
     } catch { return null; }
     const ok = await new Promise((resolve) => {
       let done = false;
-      const timer = setTimeout(() => { if (!done) { done = true; resolve(false); } }, 25000);
+      const timer = setTimeout(() => { if (!done) { done = true; resolve(false); } }, 12000);
       const onMsg = (ev) => {
         let msg; try { msg = JSON.parse(typeof ev.data === "string" ? ev.data
           : new TextDecoder().decode(ev.data)); } catch { return; }
