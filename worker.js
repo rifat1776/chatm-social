@@ -1296,9 +1296,21 @@ async function tgCheckPending(env, origin) {
       if (rec.messageId) await tgCall(env, "editMessageText", {
         chat_id: rec.chatId, message_id: rec.messageId,
         text: `📱 ${rec.appName} বানানো শেষ… 100%` });
-      const doc = await tgCall(env, "sendDocument", {
-        chat_id: rec.chatId, document: data.apkUrl,
-        caption: `✅ ${rec.appName} তৈরি। Install করতে file-এ tap করুন।` });
+      const caption = `✅ ${rec.appName} তৈরি। Install করতে file-এ tap করুন।`;
+      let doc = await tgCall(env, "sendDocument", {
+        chat_id: rec.chatId, document: data.apkUrl, caption });
+      if (!doc || !doc.ok) {
+        // URL দিয়ে না গেলে APK file নিজে download করে upload (50 MB limit)।
+        try {
+          const r = await fetch(data.apkUrl, { redirect: "follow" });
+          const bytes = await r.arrayBuffer();
+          if (r.ok && bytes.byteLength > 0 && bytes.byteLength < 50 * 1024 * 1024)
+            doc = await tgUpload(env, "sendDocument",
+              { chat_id: rec.chatId, caption }, "document", bytes,
+              rec.appName.replace(/[^A-Za-z0-9 ]/g, "").trim().replace(/\s+/g, "-") + ".apk",
+              "application/vnd.android.package-archive");
+        } catch {}
+      }
       if (doc && doc.ok) await env.RATE_LIMIT_KV.delete(k.name);
       continue;
     }
