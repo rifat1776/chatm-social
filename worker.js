@@ -2783,8 +2783,13 @@ async function handleTelegramWebhook(request, env, ctx, url) {
   catch { return json(env, { ok: false }, 400); }
   if (env.RATE_LIMIT_KV && update.update_id != null) {
     const seenKey = "tgupdate:" + update.update_id;
-    if (await env.RATE_LIMIT_KV.get(seenKey)) return json(env, { ok: true });
-    await env.RATE_LIMIT_KV.put(seenKey, "1", { expirationTtl: 86400 });
+    // KV free limit শেষ হলে get/put throw করে webhook 500 দিত, Telegram
+    // pending জমিয়ে রাখত আর bot কোনো reply দিত না। KV fail হলে
+    // dedupe বাদ দিয়ে কাজ এগিয়ে যাবে।
+    if (await env.RATE_LIMIT_KV.get(seenKey).catch(() => null))
+      return json(env, { ok: true });
+    await env.RATE_LIMIT_KV.put(seenKey, "1", { expirationTtl: 86400 })
+      .catch(() => {});
   }
   const origin = url.origin;
   if (env.RATE_LIMIT_KV) {
