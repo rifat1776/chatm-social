@@ -2024,14 +2024,14 @@ function tgStripCommand(text) {
   return String(text || "").trim();
 }
 function tgAppName(prompt) {
-  const m = prompt.match(/(?:app name|নাম|name)\s*[:\-]\s*([A-Za-z0-9 ]{2,30})/i);
+  const m = prompt.match(/(?:app name|নাম|name)\s*(?:হবে|হোক|is|:|-)\s*([\p{L}\p{N} ]{2,40})/iu);
   if (m) return m[1].trim();
   const known = prompt.match(/\b(calculator|todo|note|notes|clock|timer|stopwatch|weather|quiz|game|music|photo|expense|budget|calendar|alarm|flashlight|converter|dictionary)\b/i);
   if (known) return known[1][0].toUpperCase() + known[1].slice(1).toLowerCase() + " App";
   const bn = [[/ক্যালকুলেটর|হিসাব/, "Calculator App"], [/নোট/, "Note App"],
     [/ঘড়ি|সময়/, "Clock App"], [/আবহাওয়া/, "Weather App"],
     [/খেলা|গেম/, "Game App"], [/অ্যালার্ম/, "Alarm App"],
-    [/খরচ|বাজেট|হিসাবের খাতা/, "Expense App"], [/কুইজ/, "Quiz App"]];
+    [/খরচ|বাজেট|হিসাবের খাতা/, "Expense App"], [/কুইজ/, "Quiz App"], [/ক্যালেন্ডার/, "Calendar App"]];
   for (const [re, name] of bn) if (re.test(prompt)) return name;
   return "My App";
 }
@@ -2349,8 +2349,12 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
     : await tgActiveProject(env, userId);
   const renameTo = tgParseRename(prompt);
   const oldAppName = proj ? (proj.appName || proj.name) : "";
-  const appName = renameTo || (proj ? (proj.appName || proj.name)
-    : ((job && job.appName) || tgAppName(prompt)));
+  // App-এর নাম prompt থেকেই হবে, project-এর নাম নয়। Project-এর নাম
+  // শুধু তখনই, যখন prompt-এ কোনো নাম/ধরন বোঝা যায় না।
+  const fromPrompt = tgAppName(prompt);
+  const appName = renameTo || (fromPrompt !== "My App" ? fromPrompt
+    : (proj ? (proj.appName || proj.name)
+      : ((job && job.appName) || fromPrompt)));
   if (proj && renameTo && proj.appName !== renameTo) {
     proj.appName = renameTo;
     await tgProjectSave(env, userId, proj).catch(() => {});
