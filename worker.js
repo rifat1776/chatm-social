@@ -1724,10 +1724,14 @@ async function tgSaveLastFail(env, userId, prompt, appName, projectId) {
 }
 
 const TG_CHANNEL = "@Rifatworkplace";
+const tgMemberCache = new Map();
 async function tgIsMember(env, telegramUserId, userId) {
+  const hit = tgMemberCache.get(userId);
+  if (hit && Date.now() - hit < 600000) return true;
   if (env.RATE_LIMIT_KV) {
-    const cached = await env.RATE_LIMIT_KV.get("tgmember:" + userId);
-    if (cached === "1") return true;
+    const cached = await env.RATE_LIMIT_KV.get("tgmember:" + userId)
+      .catch(() => null);
+    if (cached === "1") { tgMemberCache.set(userId, Date.now()); return true; }
   }
   // Bot-কে @Rifatworkplace channel-এ admin থাকতে হবে, নাহলে check হবে না।
   const r = await tgCall(env, "getChatMember",
@@ -1735,8 +1739,10 @@ async function tgIsMember(env, telegramUserId, userId) {
   const m = r && r.result;
   const ok = Boolean(m && (["creator", "administrator", "member"].includes(m.status)
     || (m.status === "restricted" && m.is_member)));
+  if (ok) tgMemberCache.set(userId, Date.now());
   if (ok && env.RATE_LIMIT_KV)
-    await env.RATE_LIMIT_KV.put("tgmember:" + userId, "1", { expirationTtl: 600 });
+    await env.RATE_LIMIT_KV.put("tgmember:" + userId, "1", { expirationTtl: 600 })
+      .catch(() => {});
   return ok;
 }
 async function tgJoinPrompt(env, chatId) {
@@ -2813,7 +2819,13 @@ async function handleTelegramWebhook(request, env, ctx, url) {
   if (env.RATE_LIMIT_KV)
     await env.RATE_LIMIT_KV.put(jobKey, JSON.stringify(job),
       { expirationTtl: 3600 }).catch(() => {});
-  if (env.TG_QUEUE && typeof env.TG_QUEUE.send === "function") {
+  // Fast path: command/button/chat queue-তে যাবে না (queue-তে ৫ সেকেন্ড
+  // পর্যন্ত অপেক্ষা হতো)। শুধু লম্বা কাজ (APK/image/PDF) queue-তে যাবে।
+  const msgText = String((update.message && (update.message.text
+    || update.message.caption)) || "");
+  const longWork = !update.callback_query
+    && ["apk", "image", "pdf"].includes(tgIntent(msgText));
+  if (longWork && env.TG_QUEUE && typeof env.TG_QUEUE.send === "function") {
     try {
       await env.TG_QUEUE.send({ update, job });
       // Queue-ই এখন মালিক: KV backup job থাকলে cron পরে একই update
