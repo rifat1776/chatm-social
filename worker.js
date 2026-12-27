@@ -132,7 +132,7 @@ export default {
         apkProgress: "github-actions-steps",
         apkProgressPollSeconds: 5,
         apkIsolatedPackage: true,
-        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, projectInstructionAI: true, projectRenameOnly: true, projectIconUpload: true, fastApkSend: true, apkPollSeconds: 1, telegramPercentEdit: true, telegramUsersCount: true,
+        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, projectInstructionAI: true, projectRenameOnly: true, projectIconUpload: true, fastApkSend: true, apkPollSeconds: 1, telegramPercentEdit: true, telegramRetryButton: true, telegramUsersCount: true,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
@@ -1216,8 +1216,10 @@ async function handleBotApi(request,env,ctx,url){
         ||!timingSafeEqual(await sha256Hex(token),rec.keyTokenHash))
       return json(env,{ok:false},401);
     const icon=await env.RATE_LIMIT_KV.get("apkicon:"+id,"json").catch(()=>null);
+    // icon না থাকলে "" (null নয়): workflow-এর python null-কে "None"
+    // লেখা হিসেবে নিয়ে icon বানাতে গিয়ে পুরো build fail করত।
     return json(env,{ok:true,exists:Boolean(icon&&icon.b64),
-      icon_b64:icon?icon.b64:null,mime:icon?icon.mime:null});
+      icon_b64:icon&&icon.b64?icon.b64:"",mime:icon&&icon.mime?icon.mime:""});
   }
   if(path==="/v1/keys" && request.method==="POST"){
     const auth=await botAuth(request,env,"");
@@ -1703,6 +1705,22 @@ async function tgUsed(env, kind, userId) {
   if (!env.RATE_LIMIT_KV) return 0;
   return Number(await env.RATE_LIMIT_KV.get(
     `${kind}:${dhakaDateKey(new Date())}:${userId}`)) || 0;
+}
+
+// Build fail হলে আগের ওই একই "আবার try করুন" button; tap করলেই
+// "আবার try করো" SMS-এর মতোই একই app আবার বানানো শুরু হবে।
+function tgRetryMarkup(projectId) {
+  return { reply_markup: { inline_keyboard: [[
+    { text: "🔁 আবার try করুন",
+      callback_data: projectId ? "proj:retry:" + projectId : "retry:last" },
+  ]] } };
+}
+async function tgSaveLastFail(env, userId, prompt, appName, projectId) {
+  if (!env.RATE_LIMIT_KV || !prompt) return;
+  await env.RATE_LIMIT_KV.put("tglastfail:" + userId, JSON.stringify({
+    prompt: String(prompt).slice(0, 500), appName: appName || "",
+    projectId: projectId || undefined, at: Date.now(),
+  }), { expirationTtl: 86400 }).catch(() => {});
 }
 
 const TG_CHANNEL = "@chatmsocial";
@@ -2305,12 +2323,15 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
       await env.RATE_LIMIT_KV.delete("tgpending:" + earlyBuildId).catch(() => {});
     }
     if (proj) await tgProjectNoteBuild(env, userId, proj.id, prompt, "failed");
+    await tgSaveLastFail(env, userId, prompt, appName, proj ? proj.id : undefined);
     const errText = "❌ " + (data.error || "APK বানানো গেল না") +
       (proj ? "\n🔁 এই project-এ \"আবার try করো\" লিখলেই একই app আবার বানাব।" : "\nআবার try করুন।");
     let edited = null;
     if (sent && sent.result) edited = await tgCall(env, "editMessageText", {
-      chat_id: chatId, message_id: sent.result.message_id, text: errText });
-    if (!edited || !edited.ok) await tgSend(env, chatId, errText, tgKeyboard());
+      chat_id: chatId, message_id: sent.result.message_id, text: errText,
+      ...tgRetryMarkup(proj ? proj.id : undefined) });
+    if (!edited || !edited.ok) await tgSend(env, chatId, errText,
+      tgRetryMarkup(proj ? proj.id : undefined));
     return;
   }
   const messageId = sent && sent.result ? sent.result.message_id : null;
@@ -2372,11 +2393,14 @@ async function tgCheckOne(env, origin, rec) {
     if (attempts > 3 || !rec.prompt) {
       if (!(await tgClaimTerminal(env, rec.buildId))) return false;
       await tgProjectNoteBuild(env, rec.userId, rec.projectId, rec.prompt, "failed");
-      await tgSend(env, rec.chatId, "❌ APK বানানো যায়নি।" +
-        (rec.projectId ? " এই project-এ \"আবার try করো\" লিখলেই একই app আবার বানাব।" : " আবার try করুন।"),
-        rec.projectId ? {reply_markup:{inline_keyboard:[[{text:"🔁 আবার try করুন",callback_data:"proj:retry:"+rec.projectId}]]}} : tgKeyboard()).catch(() => {});
+      await tgSaveLastFail(env, rec.userId, rec.prompt, rec.appName, rec.projectId);
+      // Fail message-এর আগেই building flag মুছো, নাহলে সঙ্গে সঙ্গে
+      // retry button-এ tap করলে building ধরে tap-টা উপেক্ষা হতো।
       if (env.RATE_LIMIT_KV) { await env.RATE_LIMIT_KV.delete(key);
         await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId); }
+      await tgSend(env, rec.chatId, "❌ APK বানানো যায়নি।" +
+        (rec.projectId ? " এই project-এ \"আবার try করো\" লিখলেই একই app আবার বানাব।" : " আবার try করুন।"),
+        tgRetryMarkup(rec.projectId)).catch(() => {});
       return true;
     }
     const tgId = Number(String(rec.userId || "").replace("telegram-", "")) || rec.chatId;
@@ -2481,12 +2505,13 @@ async function tgCheckOne(env, origin, rec) {
     if (rec.projectId) { const pr=await tgProjectGet(env,rec.userId,rec.projectId);
       if(pr){ pr.builds=(pr.builds||[]).map(b=>b.buildId===rec.buildId?{...b,status:"failed"}:b);
         await tgProjectSave(env,rec.userId,pr).catch(()=>{}); } }
+    await tgSaveLastFail(env, rec.userId, rec.prompt, rec.appName, rec.projectId);
+    if (env.RATE_LIMIT_KV) { await env.RATE_LIMIT_KV.delete(key);
+      await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId); }
     await tgSend(env, rec.chatId,
       "❌ APK বানানো যায়নি" + (data.stage ? " (" + data.stage + ")" : "") + "।" +
       (rec.projectId ? "\n🔁 এই project-এ \"আবার try করো\" লিখলেই একই app আবার বানাব।" : " আবার try করুন।"),
-      rec.projectId ? {reply_markup:{inline_keyboard:[[{text:"🔁 আবার try করুন",callback_data:"proj:retry:"+rec.projectId}]]}} : undefined);
-    if (env.RATE_LIMIT_KV) { await env.RATE_LIMIT_KV.delete(key);
-      await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId); }
+      tgRetryMarkup(rec.projectId));
     return true;
   }
   await tgTyping(env, rec.chatId,
@@ -2871,6 +2896,19 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       } else if (!(await tgCall(env, "answerCallbackQuery",
           { callback_query_id: cq.id }), await tgIsMember(env, cq.from.id, userId))) {
         await tgJoinPrompt(env, chatId);
+      } else if (cq.data === "retry:last") {
+        // Fail message-এর retry button: "আবার try করো" SMS-এর মতোই
+        // শেষ fail হওয়া একই app আবার বানানো শুরু হবে।
+        const last = env.RATE_LIMIT_KV
+          ? await env.RATE_LIMIT_KV.get("tglastfail:" + userId, "json").catch(() => null)
+          : null;
+        if (last && last.prompt) {
+          if (last.projectId && env.RATE_LIMIT_KV)
+            await env.RATE_LIMIT_KV.put("tgactiveproject:" + userId, last.projectId);
+          await tgStartApk(env, origin, chatId, userId, last.prompt, ctx,
+            { ...(job || {}), projectId: last.projectId || undefined,
+              appName: last.appName || undefined });
+        }
       } else if (String(cq.data || "").startsWith("proj:")) {
         const parts = String(cq.data).split(":");
         const act = parts[1], pid = parts[2] || "";
