@@ -132,7 +132,7 @@ export default {
         apkProgress: "github-actions-steps",
         apkProgressPollSeconds: 5,
         apkIsolatedPackage: true,
-        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, projectInstructionAI: true, projectRenameOnly: true, projectIconUpload: true, telegramUsersCount: true,
+        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, projectInstructionAI: true, projectRenameOnly: true, projectIconUpload: true, fastApkSend: true, apkPollSeconds: 1, telegramUsersCount: true,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
@@ -1587,7 +1587,7 @@ async function handleBotApi(request,env,ctx,url){
     const assetUrl=`https://github.com/${repo}/releases/download/apk-builds/apk-${id}.apk`;
     const assetDone=async()=>{ try{
       const h=await fetch(assetUrl,{method:"HEAD",redirect:"follow",
-        signal:AbortSignal.timeout(8000)}); return h.ok; }catch{ return false; } };
+        signal:AbortSignal.timeout(3000)}); return h.ok; }catch{ return false; } };
     if(path.endsWith("/download")){
       if(!(await assetDone())) return json(env,{ok:false,status:"building",error:"APK এখনো তৈরি হয়নি, status দেখুন"},409);
       return Response.redirect(assetUrl,302);
@@ -2343,16 +2343,26 @@ async function tgCheckOne(env, origin, rec) {
     }
     return false;
   }
-  const { data } = await tgInternalApi(env, origin,
-    "/v1/apk/status?id=" + encodeURIComponent(rec.buildId), "GET",
-    rec.userId, null);
+  // Fast send: asset HEAD status API-র সঙ্গে parallel — publish শেষ হলেই
+  // পরের poll-এই (1s) ধরা পড়বে, GitHub step API-র অপেক্ষা নয়।
+  const repoFast = env.GITHUB_REPO || APK_REPO_DEFAULT;
+  const apkUrlFast = `https://github.com/${repoFast}/releases/download/apk-builds/apk-${rec.buildId}.apk`;
+  const assetReady = fetch(apkUrlFast, { method: "HEAD", redirect: "follow",
+    signal: AbortSignal.timeout(2500) }).then(r => r.ok).catch(() => false);
+  const [{ data }, assetOk] = await Promise.all([
+    tgInternalApi(env, origin,
+      "/v1/apk/status?id=" + encodeURIComponent(rec.buildId), "GET",
+      rec.userId, null),
+    assetReady]);
+  if (assetOk && data.status !== "done") { data.status = "done"; data.apkUrl = apkUrlFast; }
   const ageMin = (Date.now() - rec.created) / 60000;
   if (data.status === "done" && data.apkUrl) {
     if (!(await tgClaimTerminal(env, rec.buildId))) return false;
-    if (rec.messageId) await tgCall(env, "editMessageText", {
+    // File সবার আগে: 100% edit/typing-এর জন্য send আটকে থাকবে না।
+    if (rec.messageId) tgCall(env, "editMessageText", {
       chat_id: rec.chatId, message_id: rec.messageId,
-      text: `📱 ${rec.appName} বানানো শেষ… 100%` });
-    await tgTyping(env, rec.chatId, "upload_document");
+      text: `📱 ${rec.appName} বানানো শেষ… 100%` }).catch(() => {});
+    tgTyping(env, rec.chatId, "upload_document").catch(() => {});
     const caption = `✅ ${rec.appName} তৈরি। Install করতে file-এ tap করুন।`;
     let doc = await tgCall(env, "sendDocument", {
       chat_id: rec.chatId, document: data.apkUrl, caption });
@@ -2442,9 +2452,9 @@ async function tgCheckOne(env, origin, rec) {
 }
 // Build শুরুর পরপরই প্রায় ১ মিনিট ধরে ৪-৫ সেকেন্ড পরপর update।
 async function tgWatchBuild(env, origin, rec) {
-  for (let i = 0; i < 6; i++) { // waitUntil 30s-এর মধ্যে; বাকি cron
+  for (let i = 0; i < 14; i++) { // waitUntil 30s-এর মধ্যে; বাকি cron
     if (await tgCheckOne(env, origin, rec).catch(() => false)) return;
-    await tgSleep(2000);
+    await tgSleep(1000);
   }
 }
 // Cron (প্রতি মিনিট) থেকে: মিনিটজুড়ে ~৫ সেকেন্ড পরপর সব pending check,
@@ -2459,11 +2469,11 @@ async function tgCheckPending(env, origin) {
     const rec = await env.RATE_LIMIT_KV.get(k.name, "json").catch(() => null);
     if (rec) active.push(rec);
   }
-  for (let round = 0; round < 25 && active.length; round++) {
+  for (let round = 0; round < 55 && active.length; round++) {
     const results = await Promise.all(active.map(rec =>
       tgCheckOne(env, origin, rec).catch(() => false)));
     active = active.filter((_, i) => !results[i]);
-    if (active.length && round < 24) await tgSleep(2000);
+    if (active.length && round < 54) await tgSleep(1000);
   }
 }
 
