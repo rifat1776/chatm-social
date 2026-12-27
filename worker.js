@@ -1957,7 +1957,7 @@ async function tgInternalApi(env, origin, path, method, userId, body) {
 
 const tgSleep=(ms)=>new Promise(r=>setTimeout(r,ms));
 function tgProgressText(appName,percent,stage){
-  return `📱 ${appName} বানাচ্ছি… ${percent}%\n${stage||"Build চলছে"}\n⏳ তৈরি না হওয়া পর্যন্ত কোনো message পাঠাবেন না। তৈরি হলে APK file এখানেই পাঠাব।`;
+  return `📱 ${appName} ${percent}%\nকিছুক্ষণ অপেক্ষা করুন। কোনো SMS করবেন না, অ্যাপটি পেয়ে যাবেন।`;
 }
 // Telegram chat action ~৫ সেকেন্ড থাকে, তাই build চলাকালীন বারবার
 // পাঠাতে হয়: codegen-এ "typing", APK upload-এর আগে "upload_document"।
