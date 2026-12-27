@@ -95,10 +95,56 @@ function rotatedKeys(env) {
   return keys.slice(start).concat(keys.slice(0, start));
 }
 
-// KV free limit শেষ হলে get/put/list error দেয়; সেই error-এ bot/app
-// থামবে না — KV fail হলে ওই ধাপ বাদ দিয়ে কাজ চলবে।
+// Record রাখা: D1 থাকলে D1-তেই সব record (free limit অনেক বেশি,
+// KV limit শেষ হলেও bot ভাঙবে না)। D1 না থাকলে KV, fail হলে ধাপ বাদ।
+let d1Ready = false;
+function d1Kv(db) {
+  const ensure = async () => {
+    if (!d1Ready) {
+      await db.prepare("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT, exp INTEGER)").run();
+      d1Ready = true;
+    }
+  };
+  return {
+    __safe: true,
+    get: async (k, type) => {
+      try {
+        await ensure();
+        const row = await db.prepare("SELECT v, exp FROM kv WHERE k = ?").bind(k).first();
+        if (!row || (row.exp && row.exp < Date.now())) return null;
+        return type === "json" ? JSON.parse(row.v) : row.v;
+      } catch { return null; }
+    },
+    put: async (k, v, opts) => {
+      try {
+        await ensure();
+        const exp = opts && opts.expirationTtl ? Date.now() + opts.expirationTtl * 1000 : null;
+        await db.prepare("INSERT INTO kv (k, v, exp) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, exp = excluded.exp")
+          .bind(k, String(v), exp).run();
+      } catch {}
+    },
+    delete: async (k) => {
+      try { await ensure(); await db.prepare("DELETE FROM kv WHERE k = ?").bind(k).run(); } catch {}
+    },
+    list: async (opts) => {
+      try {
+        await ensure();
+        const prefix = (opts && opts.prefix) || "";
+        const limit = (opts && opts.limit) || 1000;
+        const res = await db.prepare("SELECT k FROM kv WHERE k LIKE ? LIMIT ?")
+          .bind(prefix + "%", limit).all();
+        return { keys: (res.results || []).map((r) => ({ name: r.k })), list_complete: true };
+      } catch { return { keys: [], list_complete: true }; }
+    },
+  };
+}
 function safeKv(env) {
-  const kv = env && env.RATE_LIMIT_KV;
+  if (!env) return env;
+  if (env.MEMORY_DB && !(env.RATE_LIMIT_KV && env.RATE_LIMIT_KV.__safe)) {
+    env.RATE_LIMIT_KV = d1Kv(env.MEMORY_DB);
+    return env;
+  }
+  const kv = env.RATE_LIMIT_KV;
   if (!kv || kv.__safe) return env;
   env.RATE_LIMIT_KV = {
     __safe: true,

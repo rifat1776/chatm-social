@@ -33,10 +33,10 @@ binding = "AI"
 
 # Per-user memory: এখন existing free KV দিয়ে চলছে।
 # D1 চালু করতে Cloudflare-এ database বানিয়ে নিচের id বসিয়ে comment তুলুন:
-# [[d1_databases]]
-# binding = "MEMORY_DB"
-# database_name = "chatm-memory"
-# database_id = "<id>"
+[[d1_databases]]
+binding = "MEMORY_DB"
+database_name = "chatm-memory"
+database_id = "b76821f1-a976-4344-8474-0d68b178a42f"
 
 # Telegram bot pending APK check (percentage + file delivery)
 [triggers]
