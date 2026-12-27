@@ -50,5 +50,5 @@ queue = "chatm-telegram-jobs"
 [[queues.consumers]]
 queue = "chatm-telegram-jobs"
 max_batch_size = 1
-max_batch_timeout = 5
+max_batch_timeout = 1
 max_retries = 3
