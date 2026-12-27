@@ -1739,6 +1739,26 @@ async function tgSaveLastFail(env, userId, prompt, appName, projectId) {
 }
 
 const TG_CHANNEL = "@Rifatworkplace";
+
+// Mode (new project-এর নাম অপেক্ষা ইত্যাদি) memory-তেও থাকে: KV limit
+// শেষ থাকলে KV-তে save হয় না, তখন পরের লেখাটা নাম না হয়ে chat হয়ে যেত।
+const tgModeCache = new Map();
+async function tgSetMode(env, userId, mode) {
+  tgModeCache.set(userId, { mode, at: Date.now() });
+  if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(
+    "tgmode:" + userId, mode, { expirationTtl: 600 });
+}
+async function tgGetMode(env, userId) {
+  const hit = tgModeCache.get(userId);
+  if (hit && Date.now() - hit.at < 600000) return hit.mode;
+  if (env.RATE_LIMIT_KV) return await env.RATE_LIMIT_KV.get("tgmode:" + userId);
+  return null;
+}
+async function tgClearMode(env, userId) {
+  tgModeCache.delete(userId);
+  if (env.RATE_LIMIT_KV) await tgClearMode(env, userId);
+}
+
 const tgMemberCache = new Map();
 async function tgIsMember(env, telegramUserId, userId) {
   const hit = tgMemberCache.get(userId);
@@ -2945,7 +2965,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
         const parts = String(cq.data).split(":");
         const act = parts[1], pid = parts[2] || "";
         if (act === "new") {
-          if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("tgmode:" + userId, "newproject", { expirationTtl: 600 });
+          await tgSetMode(env, userId, "newproject");
           await tgSend(env, chatId, "➕ নতুন project-এর নাম লিখুন — যেমন: Calculator App");
         } else if (act === "list") await tgProjectDashboard(env, chatId, userId);
         else if (act === "open") await tgProjectOpen(env, chatId, userId, pid);
@@ -3004,7 +3024,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
         if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(
           "tgmode:" + userId, mode, { expirationTtl: 600 });
         if (mode === "chat") {
-          if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
+          if (env.RATE_LIMIT_KV) await tgClearMode(env, userId);
           await tgSend(env, chatId, "💬 Chat করুন, প্রশ্ন লিখুন।", tgKeyboard());
         } else {
           await tgSend(env, chatId, TG_MODE_ASK[mode] || "লিখুন।");
@@ -3103,17 +3123,16 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     const buttonMode = TG_BUTTONS[low];
     if (buttonMode === "projects") { await tgProjectDashboard(env, chatId, userId); return; }
     if (buttonMode === "newproject") {
-      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("tgmode:" + userId, "newproject", { expirationTtl: 600 });
+      await tgSetMode(env, userId, "newproject");
       await tgSend(env, chatId, "➕ নতুন project-এর নাম লিখুন — যেমন: Calculator App", tgKeyboard());
       return;
     }
     if (buttonMode) {
       if (buttonMode === "chat") {
-        if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
+        if (env.RATE_LIMIT_KV) await tgClearMode(env, userId);
         await tgSend(env, chatId, "💬 Chat করুন, প্রশ্ন লিখুন।", tgKeyboard());
       } else {
-        if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(
-          "tgmode:" + userId, buttonMode, { expirationTtl: 600 });
+        await tgSetMode(env, userId, buttonMode);
         await tgSend(env, chatId, TG_MODE_ASK[buttonMode], tgKeyboard());
       }
       return;
@@ -3124,10 +3143,10 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
         "আমাকে তৈরি করেছেন Rifat Hossain।");
       return;
     }
-    if (env.RATE_LIMIT_KV) {
-      const m0 = await env.RATE_LIMIT_KV.get("tgmode:" + userId);
+    {
+      const m0 = await tgGetMode(env, userId);
       if (m0 === "newproject" && !cleanText.startsWith("/")) {
-        await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
+        await tgClearMode(env, userId);
         await tgCreateProject(env, chatId, userId, cleanText);
         return;
       }
@@ -3143,21 +3162,20 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     }
     let intent = tgIntent(cleanText);
     let prompt = tgStripCommand(cleanText);
-    if (env.RATE_LIMIT_KV) {
-      const mode = await env.RATE_LIMIT_KV.get("tgmode:" + userId);
+    {
+      const mode = await tgGetMode(env, userId);
       if (mode) {
         // Mode একবারই ব্যবহার হবে: সরাসরি APK/image/PDF চাইলেও mode মুছে
         // যাবে, নাহলে পরের সাধারণ message ("ki holo") আবার My App build
         // শুরু করে দিত।
-        await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
+        await tgClearMode(env, userId);
         if (intent === "chat" && !cleanText.startsWith("/")) {
           intent = mode; prompt = cleanText;
         }
       }
     }
     if (intent !== "chat" && prompt.length < 3) {
-      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(
-        "tgmode:" + userId, intent, { expirationTtl: 600 });
+      await tgSetMode(env, userId, intent);
       await tgSend(env, chatId, { apk: "কী app বানাব? লিখুন।",
         image: "কী ছবি বানাব? লিখুন।", pdf: "কী নিয়ে PDF বানাব? লিখুন।" }[intent]);
       return;
