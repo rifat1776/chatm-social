@@ -1980,7 +1980,7 @@ async function tgInternalApi(env, origin, path, method, userId, body) {
 
 const tgSleep=(ms)=>new Promise(r=>setTimeout(r,ms));
 function tgProgressText(appName,percent,stage){
-  return `📱 ${appName} ${percent}%\nকিছুক্ষণ অপেক্ষা করুন। কোনো SMS করবেন না, অ্যাপটি পেয়ে যাবেন।`;
+  return `📱 ${appName}\nকিছুক্ষণ অপেক্ষা করুন। কোনো SMS করবেন না, অ্যাপটি পেয়ে যাবেন।`;
 }
 // Percentage edit এক জায়গা থেকে, tutorial-এর নিয়মে: একই message edit,
 // percent বদলালেই শুধু edit, এক chat-এ সেকেন্ডে একটার বেশি নয়, আর
