@@ -132,7 +132,7 @@ export default {
         apkProgress: "github-actions-steps",
         apkProgressPollSeconds: 5,
         apkIsolatedPackage: true,
-        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, projectInstructionAI: true, projectRenameOnly: true, telegramUsersCount: true,
+        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, projectInstructionAI: true, projectRenameOnly: true, projectIconUpload: true, telegramUsersCount: true,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
@@ -1205,6 +1205,20 @@ async function handleBotApi(request,env,ctx,url){
     }
     return json(env,{ok:false,error:"action ঠিক নেই"},400);
   }
+  if(path==="/v1/apk/icon" && request.method==="POST"){
+    // Workflow-only: same one-time build token as keystore.
+    let body={}; try{body=await request.json();}catch{return json(env,{ok:false},400);}
+    const id=String(body.buildId||"").replace(/[^A-Za-z0-9_-]/g,"").slice(0,64);
+    const token=String(body.token||"");
+    if(!id||!token||!env.RATE_LIMIT_KV) return json(env,{ok:false},401);
+    const rec=await env.RATE_LIMIT_KV.get("apkbuild:"+id,"json").catch(()=>null);
+    if(!rec||!rec.keyTokenHash||Date.now()-rec.created>20*60000
+        ||!timingSafeEqual(await sha256Hex(token),rec.keyTokenHash))
+      return json(env,{ok:false},401);
+    const icon=await env.RATE_LIMIT_KV.get("apkicon:"+id,"json").catch(()=>null);
+    return json(env,{ok:true,exists:Boolean(icon&&icon.b64),
+      icon_b64:icon?icon.b64:null,mime:icon?icon.mime:null});
+  }
   if(path==="/v1/keys" && request.method==="POST"){
     const auth=await botAuth(request,env,"");
     if(!auth||!auth.admin) return json(env,{ok:false,error:"Admin X-App-Token লাগবে"},401);
@@ -1263,6 +1277,12 @@ async function handleBotApi(request,env,ctx,url){
     let projRec=null;
     if(projectId&&env.RATE_LIMIT_KV)
       projRec=await env.RATE_LIMIT_KV.get("tgproject:"+auth.userId+":"+projectId,"json").catch(()=>null);
+    // User-এর পাঠানো ছবি = launcher icon। নতুন icon না দিলে project-এর
+    // আগের icon-ই থাকবে (update/retry-তে icon হারাবে না)।
+    let iconB64=auth.admin?String(body.iconB64||""):"";
+    let iconMime=auth.admin?String(body.iconMime||"image/jpeg"):"image/jpeg";
+    if(!/^[A-Za-z0-9+/=]+$/.test(iconB64)||iconB64.length<100||iconB64.length>3000000) iconB64="";
+    if(!iconB64&&projRec&&projRec.iconB64){iconB64=projRec.iconB64;iconMime=projRec.iconMime||iconMime;}
     let identity;
     if(prevRec&&prevRec.packageName){
       identity={packageName:prevRec.packageName,versionCode:prevRec.versionCode,
@@ -1498,6 +1518,8 @@ async function handleBotApi(request,env,ctx,url){
       versionCode:identity.versionCode,versionName:identity.versionName,
       keyTokenHash:await sha256Hex(keyToken),projectId:projectId||undefined};
     if(env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkbuild:"+buildId,JSON.stringify(rec0),{expirationTtl:604800});
+    if(iconB64&&env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("apkicon:"+buildId,
+      JSON.stringify({b64:iconB64,mime:iconMime}),{expirationTtl:3600}).catch(()=>{});
     const dispatch=(inputs)=>fetch(`https://api.github.com/repos/${repo}/actions/workflows/apk-build.yml/dispatches`,{
       method:"POST",
       headers:{authorization:"Bearer "+env.GITHUB_TOKEN,accept:"application/vnd.github+json",
@@ -1532,6 +1554,7 @@ async function handleBotApi(request,env,ctx,url){
       if(proj){ proj.code=source.slice(0,60000); proj.packageName=pkg; proj.appName=appName;
         proj.versionCode=identity.versionCode; proj.versionName=identity.versionName;
         proj.lastBuildId=buildId; proj.updated=Date.now();
+        if(iconB64){proj.iconB64=iconB64;proj.iconMime=iconMime;}
         proj.lastPrompt=prompt.slice(0,500); proj.lastStatus="building";
         proj.builds=[...(proj.builds||[]),{buildId,versionName:identity.versionName,
           versionCode:identity.versionCode,at:Date.now(),status:"building",
@@ -2127,6 +2150,41 @@ async function tgProjectOpen(env,chatId,userId,id){
     [{text:"⬅ Dashboard",callback_data:"proj:list"}],
   ]}});
 }
+function tgIconFile(msg){
+  if(msg.photo&&msg.photo.length){
+    const sorted=[...msg.photo].sort((a,b)=>(a.width||0)-(b.width||0));
+    const pick=sorted.filter(x=>(x.width||0)<=640).pop()||sorted[0];
+    return {fileId:pick.file_id,mime:"image/jpeg"};
+  }
+  if(msg.document&&/^image\/(png|jpe?g|webp)$/i.test(msg.document.mime_type||"")
+     &&(msg.document.file_size||0)<5*1024*1024)
+    return {fileId:msg.document.file_id,mime:msg.document.mime_type};
+  return null;
+}
+function tgIsIconText(text){
+  return /(icon|আইকন|logo|লোগো)/i.test(String(text||""));
+}
+function tgIconOnlyText(text){
+  const t=String(text||"").toLowerCase();
+  if(!tgIsIconText(t)) return false;
+  // icon ছাড়া অন্য কাজ (নাম/color/feature/app বানাও) থাকলে icon-only নয়
+  return !/(name|নাম|color|colour|রং|button|বাটন|feature|ফিচার|dark|theme|থিম|history|search|fix|bug|delete|font|screen|design|app বানাও|app banao|calculator|todo|note app)/.test(t);
+}
+async function tgDownloadIcon(env,file){
+  const gf=await tgCall(env,"getFile",{file_id:file.fileId});
+  const path=gf&&gf.result&&gf.result.file_path;
+  if(!path) return null;
+  try{
+    const r=await fetch("https://api.telegram.org/file/bot"+env.TELEGRAM_BOT_TOKEN+"/"+path,
+      {signal:AbortSignal.timeout(15000)});
+    if(!r.ok) return null;
+    const buf=new Uint8Array(await r.arrayBuffer());
+    if(buf.length<100||buf.length>2*1024*1024) return null;
+    let bin=""; for(let i=0;i<buf.length;i+=32768)
+      bin+=String.fromCharCode(...buf.subarray(i,i+32768));
+    return {b64:btoa(bin),mime:file.mime};
+  }catch{return null;}
+}
 async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
   const proj = (job && job.projectId)
@@ -2172,6 +2230,10 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
       lastStage: "App code বানাচ্ছি" }), { expirationTtl: 3600 }).catch(() => {});
     await tgSetBuilding(env, userId, earlyBuildId);
   }
+  if (!(job && job.iconB64) && !(proj && proj.iconB64) && env.RATE_LIMIT_KV) {
+    const pend = await env.RATE_LIMIT_KV.get("tgiconpending:" + userId, "json").catch(() => null);
+    if (pend && pend.b64) { job = { ...(job || {}), iconB64: pend.b64, iconMime: pend.mime }; }
+  }
   const projectContext = proj
     ? await tgProjectContextText(env, userId, proj, prompt).catch(() => "") : "";
   const { status, data } = await tgInternalApi(env, origin, "/v1/apk/build",
@@ -2179,7 +2241,10 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
       projectId: proj ? proj.id : undefined,
       projectContext: projectContext || undefined,
       prevCode: proj && proj.code ? proj.code : undefined,
-      exactSource: (proj && proj.code && tgIsRenameOnly(prompt)) ? proj.code : undefined,
+      exactSource: (proj && proj.code && (tgIsRenameOnly(prompt)
+        || (job && job.iconOnly) || /^App icon change:/.test(prompt))) ? proj.code : undefined,
+      iconB64: (job && job.iconB64) || (proj && proj.iconB64) || undefined,
+      iconMime: (job && job.iconMime) || (proj && proj.iconMime) || undefined,
       oldAppName: oldAppName || undefined,
       buildId: earlyBuildId || undefined,
       longCodegen: Boolean(job && (job.viaQueue || job.attempts)) });
@@ -2823,7 +2888,8 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       }
       return;
     }
-    if (!text) {
+    const iconFile = tgIconFile(msg);
+    if (!text && !iconFile) {
       if (msg.chat.type === "private")
         await tgSend(env, chatId, "লেখা পাঠান — chat, APK, ছবি বা PDF বানাতে পারব।");
       return;
@@ -2851,6 +2917,42 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       await tgSend(env, chatId,
         "Bot-এ command শুধু দুটি: /start আর /admin help\nবাকি কাজ নিচের button দিয়ে করুন।",
         tgKeyboard());
+      return;
+    }
+    if (iconFile && (tgIsIconText(cleanText) || !cleanText)) {
+      const icon = await tgDownloadIcon(env, iconFile);
+      if (!icon) { await tgSend(env, chatId, "❌ ছবিটা নেওয়া গেল না, আবার পাঠান।"); return; }
+      const proj = await tgActiveProject(env, userId);
+      if (proj) {
+        proj.iconB64 = icon.b64; proj.iconMime = icon.mime;
+        await tgProjectSave(env, userId, proj).catch(() => {});
+      } else if (env.RATE_LIMIT_KV) {
+        await env.RATE_LIMIT_KV.put("tgiconpending:" + userId,
+          JSON.stringify(icon), { expirationTtl: 86400 }).catch(() => {});
+      }
+      const iconOnly = !cleanText || tgIconOnlyText(cleanText);
+      if (iconOnly) {
+        if (proj && proj.code) {
+          // শুধু icon বদলাবে: আগের code হুবহু, নতুন version APK।
+          await tgStartApk(env, origin, chatId, userId,
+            "App icon change: user-er pathano chhobi launcher icon hobe",
+            ctx, { ...(job || {}), iconOnly: true,
+              iconB64: icon.b64, iconMime: icon.mime });
+        } else {
+          await tgSend(env, chatId,
+            "✅ Icon save হলো। App বানালে এই ছবিটাই icon হবে।", tgKeyboard());
+        }
+        return;
+      }
+      // Caption-এ app বানানো/update-এর নির্দেশও আছে: ওই কাজটাই হবে,
+      // সঙ্গে এই ছবি icon হিসেবে বসবে।
+      await tgStartApk(env, origin, chatId, userId, cleanText, ctx,
+        { ...(job || {}), iconB64: icon.b64, iconMime: icon.mime });
+      return;
+    }
+    if (iconFile) {
+      await tgSend(env, chatId,
+        "ছবিটা app icon করতে caption-এ লিখুন: এই pic-টা app-এর icon-এ বসাও");
       return;
     }
     const buttonMode = TG_BUTTONS[low];
