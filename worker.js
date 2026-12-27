@@ -1757,7 +1757,7 @@ async function tgGetMode(env, userId) {
 }
 async function tgClearMode(env, userId) {
   tgModeCache.delete(userId);
-  if (env.RATE_LIMIT_KV) await tgClearMode(env, userId);
+  if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId);
 }
 
 const tgMemberCache = new Map();
@@ -3206,8 +3206,6 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     try {
       const chatId = update.message && update.message.chat.id;
       if (chatId) await tgSend(env, chatId, "❌ সমস্যা হয়েছে, আবার try করুন।");
-      // Developer-কে আসল কারণটা পাঠানো হয়, যাতে fix করা যায়।
-      await tgSend(env, 8705841266, "Bot error: " + tgLastError.message);
     } catch {}
   }
   return;
