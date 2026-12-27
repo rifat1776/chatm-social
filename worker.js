@@ -95,8 +95,23 @@ function rotatedKeys(env) {
   return keys.slice(start).concat(keys.slice(0, start));
 }
 
+// KV free limit শেষ হলে get/put/list error দেয়; সেই error-এ bot/app
+// থামবে না — KV fail হলে ওই ধাপ বাদ দিয়ে কাজ চলবে।
+function safeKv(env) {
+  const kv = env && env.RATE_LIMIT_KV;
+  if (!kv || kv.__safe) return env;
+  env.RATE_LIMIT_KV = {
+    __safe: true,
+    get: (...a) => kv.get(...a).catch(() => null),
+    put: (...a) => kv.put(...a).catch(() => {}),
+    delete: (...a) => kv.delete(...a).catch(() => {}),
+    list: (...a) => kv.list(...a).catch(() => ({ keys: [], list_complete: true })),
+  };
+  return env;
+}
+
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env, ctx) { env = safeKv(env);
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
@@ -254,7 +269,7 @@ export default {
     return json(env, { ok: false, error: "এই ঠিকানা নেই" }, 404);
   },
 
-  async scheduled(event, env, ctx) {
+  async scheduled(event, env, ctx) { env = safeKv(env);
     // Cron প্রতি মিনিটে শুরু হয়, ভেতরে ~৫ সেকেন্ড পরপর GitHub Actions-এর
     // আসল step check করে percentage update + তৈরি হলে APK file পাঠানো।
     ctx.waitUntil((async () => {
@@ -269,7 +284,7 @@ export default {
   // Cloudflare Queues consumer: waitUntil-এর 30s সীমা নেই (consumer
   // invocation 15 মিনিট পর্যন্ত), তাই লম্বা AI code-gen এখানে নিরাপদ।
   // Webhook শুধু queue-তে দিয়ে সঙ্গে সঙ্গে ack করে (Telegram retry নয়)।
-  async queue(batch, env, ctx) {
+  async queue(batch, env, ctx) { env = safeKv(env);
     const origin = "https://chatm-server.rifathossainraa17.workers.dev";
     for (const msg of batch.messages) {
       try {
