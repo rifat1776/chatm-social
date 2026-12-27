@@ -1374,7 +1374,11 @@ async function handleBotApi(request,env,ctx,url){
       +"(e.g. only the name, only a color, only one button, only the requested feature). "
       +"Keep EVERYTHING else exactly as it is: same design, colors, layout, text, features, "
       +"logic, data keys. Do NOT redesign, do NOT add unasked features, do NOT remove or "
-      +"rename anything else. If only the app name changes, keep the code identical except "
+      +"rename anything else. EXCEPTION: if the user explicitly asks for UI redesign / "
+      +"make it beautiful / professional / sundor, then redesign the UI professionally "
+      +"(new design system, layout, colors, spacing, cards, typography) BUT preserve "
+      +"EVERY existing feature, logic, data keys and text content exactly - only the "
+      +"visual design changes. If only the app name changes, keep the code identical except "
       +"the displayed title text. Return the COMPLETE MainActivity.java:\n"+prevCode:sys;
     if(projectContext) sysFull+="\nPROJECT CONTEXT (this project's own memory/history/builds only; "
       +"the user instruction applies to THIS project's app, keep existing features "
