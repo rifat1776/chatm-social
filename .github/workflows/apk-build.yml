@@ -104,6 +104,32 @@ jobs:
             </application>
           </manifest>
           EOF
+      - name: Fetch custom launcher icon
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          KEY_TOKEN: ${{ inputs.key_token }}
+          SERVER_URL: ${{ inputs.server_url }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEY_TOKEN" ] && [ -n "$SERVER_URL" ]; then
+            RESP=$(curl -s -X POST "$SERVER_URL/v1/apk/icon" -H 'content-type: application/json' -d "{\"buildId\":\"$BUILD_ID\",\"token\":\"$KEY_TOKEN\"}" || true)
+            ICON_B64=$(printf '%s' "$RESP" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("icon_b64",""))' 2>/dev/null || true)
+            if [ -n "$ICON_B64" ]; then
+              python3 -c 'import PIL' 2>/dev/null || pip install -q pillow
+              ICON_B64="$ICON_B64" python3 - <<'PY'
+          import os, base64, io
+          from PIL import Image
+          b64 = os.environ["ICON_B64"]
+          if b64.startswith("data:"): b64 = b64.split(",", 1)[1]
+          im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGBA")
+          w, h = im.size
+          s = min(w, h)
+          im = im.crop(((w-s)//2, (h-s)//2, (w+s)//2, (h+s)//2)).resize((432, 432), Image.LANCZOS)
+          im.save("work/res/mipmap-xxxhdpi/ic_launcher.png")
+          print("custom icon saved: ic_launcher.png 432x432")
+          PY
+            fi
+          fi
       - name: Compile resources
         run: |
           set -euo pipefail
