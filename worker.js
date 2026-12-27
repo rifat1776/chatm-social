@@ -1743,6 +1743,7 @@ const TG_CHANNEL = "@Rifatworkplace";
 // Mode (new project-এর নাম অপেক্ষা ইত্যাদি) memory-তেও থাকে: KV limit
 // শেষ থাকলে KV-তে save হয় না, তখন পরের লেখাটা নাম না হয়ে chat হয়ে যেত।
 const tgModeCache = new Map();
+let tgLastError = null;
 async function tgSetMode(env, userId, mode) {
   tgModeCache.set(userId, { mode, at: Date.now() });
   if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(
@@ -1842,6 +1843,7 @@ async function handleTelegramDebug(request, env) {
   }
   const last = await env.RATE_LIMIT_KV.get("tglastupdate", "json").catch(() => null);
   out.lastUpdate = last;
+  out.lastError = tgLastError;
   if (last && last.telegramUserId && env.TELEGRAM_BOT_TOKEN) {
     const cm = await tgCall(env, "getChatMember",
       { chat_id: TG_CHANNEL, user_id: last.telegramUserId });
@@ -3199,6 +3201,8 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     else await tgChat(env, chatId, userId, cleanText,
       await tgActiveProject(env, userId));
   } catch (e) {
+    tgLastError = { at: Date.now(), message: String(e && e.message || e).slice(0, 300),
+      stack: String(e && e.stack || "").slice(0, 600) };
     try {
       const chatId = update.message && update.message.chat.id;
       if (chatId) await tgSend(env, chatId, "❌ সমস্যা হয়েছে, আবার try করুন।");
