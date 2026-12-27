@@ -2069,7 +2069,13 @@ async function tgInternalApi(env, origin, path, method, userId, body) {
 
 const tgSleep=(ms)=>new Promise(r=>setTimeout(r,ms));
 function tgProgressText(appName,percent,stage){
-  return `📱 ${appName}\nকিছুক্ষণ অপেক্ষা করুন। কোনো SMS করবেন না, অ্যাপটি পেয়ে যাবেন।`;
+  const p=Math.max(0,Math.min(100,Math.round(percent||0)));
+  const mark=(done,now)=>done?"✅":(now?"⏳":"⬜");
+  return `📱 ${appName}\n`
+    + `${mark(p>=40,p<40)} Code তৈরি\n`
+    + `${mark(p>=90,p>=40&&p<90)} Build চলছে\n`
+    + `${mark(p>=100,p>=90&&p<100)} APK পাঠানো\n`
+    + `কিছুক্ষণ অপেক্ষা করুন। কোনো SMS করবেন না, অ্যাপটি পেয়ে যাবেন।`;
 }
 // Percentage edit এক জায়গা থেকে, tutorial-এর নিয়মে: একই message edit,
 // percent বদলালেই শুধু edit, এক chat-এ সেকেন্ডে একটার বেশি নয়, আর
@@ -2087,7 +2093,7 @@ async function tgEditProgress(env,chatId,messageId,appName,percent,force){
   if(st.percent>=percent) return true; // এই percent ইতিমধ্যে দেখানো হয়েছে
   const now=Date.now();
   if(st.busy||now<st.until) return false;
-  if(!force&&percent<100&&now-st.at<1500) return false;
+  if(!force&&percent<100&&now-st.at<1000) return false;
   st.busy=true;
   try{
     const res=await tgCall(env,"editMessageText",{chat_id:chatId,
