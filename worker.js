@@ -1723,13 +1723,13 @@ async function tgSaveLastFail(env, userId, prompt, appName, projectId) {
   }), { expirationTtl: 86400 }).catch(() => {});
 }
 
-const TG_CHANNEL = "@chatmsocial";
+const TG_CHANNEL = "@Rifatworkplace";
 async function tgIsMember(env, telegramUserId, userId) {
   if (env.RATE_LIMIT_KV) {
     const cached = await env.RATE_LIMIT_KV.get("tgmember:" + userId);
     if (cached === "1") return true;
   }
-  // Bot-কে @chatmsocial channel-এ admin থাকতে হবে, নাহলে check হবে না।
+  // Bot-কে @Rifatworkplace channel-এ admin থাকতে হবে, নাহলে check হবে না।
   const r = await tgCall(env, "getChatMember",
     { chat_id: TG_CHANNEL, user_id: telegramUserId });
   const m = r && r.result;
@@ -1742,9 +1742,9 @@ async function tgIsMember(env, telegramUserId, userId) {
 async function tgJoinPrompt(env, chatId) {
   await tgSend(env, chatId,
     "🔒 Bot ব্যবহার করতে আগে আমাদের channel-এ join করুন:\n" +
-    "👉 @chatmsocial\n\nJoin করার পর নিচের button-এ tap করুন।",
+    "👉 @Rifatworkplace\n\nJoin করার পর নিচের button-এ tap করুন।",
     { reply_markup: { inline_keyboard: [
-      [{ text: "📢 Channel-এ Join করুন", url: "https://t.me/chatmsocial" }],
+      [{ text: "📢 Channel-এ Join করুন", url: "https://t.me/Rifatworkplace" }],
       [{ text: "✅ Join করেছি", callback_data: "check_join" }],
     ] } });
 }
@@ -2890,7 +2890,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
           await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
         } else {
           await tgCall(env, "answerCallbackQuery", { callback_query_id: cq.id,
-            text: "আগে @chatmsocial channel-এ join করুন", show_alert: true });
+            text: "আগে @Rifatworkplace channel-এ join করুন", show_alert: true });
           await tgJoinPrompt(env, chatId);
         }
       } else if (!(await tgCall(env, "answerCallbackQuery",
