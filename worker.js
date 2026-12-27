@@ -132,7 +132,7 @@ export default {
         apkProgress: "github-actions-steps",
         apkProgressPollSeconds: 5,
         apkIsolatedPackage: true,
-        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, projectInstructionAI: true, projectRenameOnly: true, projectIconUpload: true, fastApkSend: true, apkPollSeconds: 1, telegramUsersCount: true,
+        apkProfessionalUi: true, apkCodeModel: "hydrogen-first", apkQualityGate: true, telegramProjects: true, projectMemoryIsolated: true, projectRetry: true, projectInstructionAI: true, projectRenameOnly: true, projectIconUpload: true, fastApkSend: true, apkPollSeconds: 1, telegramPercentEdit: true, telegramUsersCount: true,
         apkBuildConfigured: Boolean(env.GITHUB_TOKEN),
         apkDailyLimitPerUser: positiveInt(env.APK_DAILY_LIMIT_PER_USER, 3),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
@@ -1456,18 +1456,23 @@ async function handleBotApi(request,env,ctx,url){
             }catch{}
           }
           const pct=Math.min(38,5+Math.floor(raw.length/500));
-          if(reqBuildId&&env.RATE_LIMIT_KV&&pct>=lastPct+2&&Date.now()-lastEdit>2500){
-            lastPct=pct; lastEdit=Date.now();
+          if(reqBuildId&&env.RATE_LIMIT_KV&&pct>=lastPct+2&&Date.now()-lastEdit>1500){
+            lastEdit=Date.now();
             const stage="App code বানাচ্ছি ("+raw.split("\n").length+" line লেখা হয়েছে)";
             const pend=await env.RATE_LIMIT_KV.get("tgpending:"+reqBuildId,"json").catch(()=>null);
             if(pend&&pend.phase==="codegen"){
-              pend.lastPercent=Math.max(pend.lastPercent||2,pct); pend.lastStage=stage;
-              await env.RATE_LIMIT_KV.put("tgpending:"+reqBuildId,JSON.stringify(pend),{expirationTtl:3600}).catch(()=>{});
+              const showPct=Math.max(pend.lastPercent||2,pct);
+              pend.lastPercent=showPct; pend.lastStage=stage;
+              // Edit সফল হলেই shownPercent এগোবে; ব্যর্থ হলে cron watcher
+              // একই percent আবার দেখানোর চেষ্টা করবে, আটকে থাকবে না।
               if(pend.chatId&&pend.messageId&&env.TELEGRAM_BOT_TOKEN){
                 await tgTyping(env,pend.chatId,"typing");
-                await tgCall(env,"editMessageText",{chat_id:pend.chatId,message_id:pend.messageId,
-                  text:tgProgressText(pend.appName||appName,pend.lastPercent,stage)}).catch(()=>{});
+                if(await tgEditProgress(env,pend.chatId,pend.messageId,
+                    pend.appName||appName,showPct)){
+                  pend.shownPercent=showPct; lastPct=pct;
+                }
               }
+              await env.RATE_LIMIT_KV.put("tgpending:"+reqBuildId,JSON.stringify(pend),{expirationTtl:3600}).catch(()=>{});
             }
           }
         }
@@ -1959,10 +1964,51 @@ const tgSleep=(ms)=>new Promise(r=>setTimeout(r,ms));
 function tgProgressText(appName,percent,stage){
   return `📱 ${appName} ${percent}%\nকিছুক্ষণ অপেক্ষা করুন। কোনো SMS করবেন না, অ্যাপটি পেয়ে যাবেন।`;
 }
+// Percentage edit এক জায়গা থেকে, tutorial-এর নিয়মে: একই message edit,
+// percent বদলালেই শুধু edit, এক chat-এ সেকেন্ডে একটার বেশি নয়, আর
+// Telegram 429 দিলে retry_after পর্যন্ত অপেক্ষা। Edit সফল হলেই true —
+// ব্যর্থ হলে caller percent "দেখানো হয়েছে" ধরবে না, পরের poll-এ আবার
+// চেষ্টা হবে। আগে ব্যর্থ edit-ও সফল ধরে percent এগিয়ে রাখা হতো, তাই
+// message-এ percent আটকে থাকত।
+const tgProgressState=new Map();
+async function tgEditProgress(env,chatId,messageId,appName,percent,force){
+  percent=Math.max(0,Math.min(100,Math.round(percent||0)));
+  if(!chatId||!messageId||!env.TELEGRAM_BOT_TOKEN) return false;
+  const key=chatId+":"+messageId;
+  const st=tgProgressState.get(key)||{percent:-1,at:0,until:0,busy:false};
+  tgProgressState.set(key,st);
+  if(st.percent>=percent) return true; // এই percent ইতিমধ্যে দেখানো হয়েছে
+  const now=Date.now();
+  if(st.busy||now<st.until) return false;
+  if(!force&&percent<100&&now-st.at<1500) return false;
+  st.busy=true;
+  try{
+    const res=await tgCall(env,"editMessageText",{chat_id:chatId,
+      message_id:messageId,
+      text:percent>=100?`📱 ${appName} বানানো শেষ… 100%`
+        :tgProgressText(appName,percent)});
+    if(res&&res.ok){ st.percent=percent; st.at=Date.now(); return true; }
+    const desc=String((res&&res.description)||"");
+    if(/message is not modified/i.test(desc)){
+      st.percent=percent; st.at=Date.now(); return true;
+    }
+    if(res&&res.error_code===429){
+      const wait=Number(res.parameters&&res.parameters.retry_after)||5;
+      st.until=Date.now()+Math.min(120,Math.max(1,wait))*1000;
+    }
+    return false;
+  }catch{ return false; } finally{ st.busy=false; }
+}
 // Telegram chat action ~৫ সেকেন্ড থাকে, তাই build চলাকালীন বারবার
 // পাঠাতে হয়: codegen-এ "typing", APK upload-এর আগে "upload_document"।
+// প্রতি সেকেন্ডে পাঠালে flood limit-এ percent edit-ও আটকে যায়, তাই
+// এক chat-এ ৪ সেকেন্ডে একবারের বেশি নয়।
+const tgTypingState=new Map();
 async function tgTyping(env, chatId, action) {
   if (!chatId || !env.TELEGRAM_BOT_TOKEN) return;
+  const now=Date.now();
+  if(now-(tgTypingState.get(chatId)||0)<4000) return;
+  tgTypingState.set(chatId,now);
   await tgCall(env, "sendChatAction",
     { chat_id: chatId, action: action || "typing" }).catch(() => {});
 }
@@ -2190,7 +2236,7 @@ async function tgDownloadIcon(env,file){
   }catch{return null;}
 }
 async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
-  await tgCall(env, "sendChatAction", { chat_id: chatId, action: "typing" });
+  await tgTyping(env, chatId, "typing");
   const proj = (job && job.projectId)
     ? await tgProjectGet(env, userId, job.projectId)
     : await tgActiveProject(env, userId);
@@ -2205,9 +2251,9 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
   if (proj) await tgProjectNoteBuild(env, userId, proj.id, prompt, "building");
   let sent = null;
   if (job && job.messageId) {
-    await tgCall(env, "editMessageText", { chat_id: chatId,
-      message_id: job.messageId,
-      text: tgProgressText(appName, 2, "App code বানাচ্ছি") });
+    // Resume হলে percent পেছনে নামবে না: আগের percent থেকেই আবার উঠবে।
+    await tgEditProgress(env, chatId, job.messageId, appName,
+      Math.max(2, job.lastPercent || 2));
     sent = { result: { message_id: job.messageId } };
   } else {
     sent = await tgSend(env, chatId,
@@ -2231,6 +2277,7 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
       attempts: (prev && prev.attempts) || 0, codegenStarted: Date.now(),
       projectId: proj ? proj.id : undefined,
       lastPercent: Math.max(2, (prev && prev.lastPercent) || 2),
+      shownPercent: (prev && prev.shownPercent) || 2,
       lastStage: "App code বানাচ্ছি" }), { expirationTtl: 3600 }).catch(() => {});
     await tgSetBuilding(env, userId, earlyBuildId);
   }
@@ -2270,11 +2317,10 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
   const rec = { buildId: data.buildId, chatId, messageId, userId, appName, phase: "dispatched",
     projectId: proj ? proj.id : undefined,
     prompt: String(prompt || "").slice(0, 500),
-    created: Date.now(), lastPercent: data.percent || 40,
+    created: Date.now(), lastPercent: data.percent || 40, shownPercent: 2,
     lastStage: data.stage || "GitHub queue-তে পাঠানো হয়েছে" };
-  if (messageId) await tgCall(env, "editMessageText", {
-    chat_id: chatId, message_id: messageId,
-    text: tgProgressText(appName, rec.lastPercent, rec.lastStage) });
+  if (messageId && await tgEditProgress(env, chatId, messageId, appName,
+      rec.lastPercent)) rec.shownPercent = rec.lastPercent;
   if (env.RATE_LIMIT_KV) {
     await env.RATE_LIMIT_KV.put("tgpending:" + data.buildId,
       JSON.stringify(rec), { expirationTtl: 3600 });
@@ -2300,17 +2346,23 @@ async function tgCheckOne(env, origin, rec) {
     const fresh = await env.RATE_LIMIT_KV.get(key, "json").catch(() => null);
     if (!fresh) return true; // অন্য watcher শেষ করেছে
     if ((fresh.lastPercent || 0) > (rec.lastPercent || 0)) rec = fresh;
+    rec.shownPercent = Math.max(rec.shownPercent || 0,
+      fresh.shownPercent || 0);
   }
   if (rec.phase === "codegen") {
     const started = rec.codegenStarted || rec.created || 0;
     if (Date.now() - started < 150000) {
-      // Streaming codegen-এর আসল percent/stage message-এ দেখাও।
+      // Streaming codegen-এর আসল percent message-এ দেখাও। একই percent
+      // বারবার edit নয় (flood limit), শুধু বাড়লেই edit; ব্যর্থ হলে
+      // পরের check-এ আবার চেষ্টা হবে।
       await tgTyping(env, rec.chatId, "typing");
-      if (rec.messageId && rec.lastPercent)
-        await tgCall(env, "editMessageText", { chat_id: rec.chatId,
-          message_id: rec.messageId,
-          text: tgProgressText(rec.appName, rec.lastPercent,
-            rec.lastStage || "App code বানাচ্ছি") }).catch(() => {});
+      if (rec.messageId && rec.lastPercent > (rec.shownPercent || 0)
+          && await tgEditProgress(env, rec.chatId, rec.messageId,
+            rec.appName, rec.lastPercent)) {
+        rec.shownPercent = rec.lastPercent;
+        if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(key,
+          JSON.stringify(rec), { expirationTtl: 3600 }).catch(() => {});
+      }
       return false;
     } // strong-model code-gen চলছে (125s পর্যন্ত)
     // Code-gen আটকে গেছে (waitUntil cancel): queue-তে resume job বসাও,
@@ -2336,6 +2388,7 @@ async function tgCheckOne(env, origin, rec) {
       await env.RATE_LIMIT_KV.put(jobKey, JSON.stringify({
         key: jobKey, origin, created: Date.now(), leaseUntil: 0, attempts,
         buildId: rec.buildId, messageId: rec.messageId, appName: rec.appName,
+        lastPercent: rec.lastPercent || 2,
         update: { update_id: "resume-" + rec.buildId + "-" + attempts,
           message: { chat: { id: rec.chatId, type: "private" },
             from: { id: tgId }, text: rec.prompt } },
@@ -2359,9 +2412,8 @@ async function tgCheckOne(env, origin, rec) {
   if (data.status === "done" && data.apkUrl) {
     if (!(await tgClaimTerminal(env, rec.buildId))) return false;
     // File সবার আগে: 100% edit/typing-এর জন্য send আটকে থাকবে না।
-    if (rec.messageId) tgCall(env, "editMessageText", {
-      chat_id: rec.chatId, message_id: rec.messageId,
-      text: `📱 ${rec.appName} বানানো শেষ… 100%` }).catch(() => {});
+    if (rec.messageId) tgEditProgress(env, rec.chatId, rec.messageId,
+      rec.appName, 100, true).catch(() => {});
     tgTyping(env, rec.chatId, "upload_document").catch(() => {});
     const caption = `✅ ${rec.appName} তৈরি। Install করতে file-এ tap করুন।`;
     let doc = await tgCall(env, "sendDocument", {
@@ -2379,6 +2431,10 @@ async function tgCheckOne(env, origin, rec) {
       } catch {}
     }
     if (doc && doc.ok) {
+      // File পাঠানো শেষ, এখন 100% নিশ্চিত করো (আগের edit throttle/429-এ
+      // আটকে থাকলে এখানে আবার চেষ্টা হবে, file দেরি হবে না)।
+      if (rec.messageId) await tgEditProgress(env, rec.chatId,
+        rec.messageId, rec.appName, 100, true).catch(() => {});
       if (rec.projectId) { const pr=await tgProjectGet(env,rec.userId,rec.projectId);
         if(pr){ pr.builds=(pr.builds||[]).map(b=>b.buildId===rec.buildId?{...b,status:"done"}:b);
           pr.lastStatus="done"; pr.lastPrompt=rec.prompt||pr.lastPrompt;
@@ -2394,10 +2450,8 @@ async function tgCheckOne(env, origin, rec) {
     // Compile fail: আসল error দেখে code ঠিক করে একবার নিজে আবার বানাও,
     // user-এর limit কাটবে না। Progress message-এই percentage চলবে।
     if (!(await tgClaimTerminal(env, rec.buildId))) return false;
-    if (rec.messageId) await tgCall(env, "editMessageText", {
-      chat_id: rec.chatId, message_id: rec.messageId,
-      text: tgProgressText(rec.appName, data.percent || 42,
-        "Code-এ ভুল পেয়েছি, ঠিক করে আবার বানাচ্ছি") });
+    if (rec.messageId) await tgEditProgress(env, rec.chatId, rec.messageId,
+      rec.appName, Math.max(data.percent || 42, rec.lastPercent || 42));
     const retryPrompt = rec.prompt + "\n\nIMPORTANT: previous generated code "
       + "FAILED to compile with: " + data.errorExcerpt.join(" | ")
       + ". Write the complete app again avoiding that error; use only "
@@ -2439,15 +2493,22 @@ async function tgCheckOne(env, origin, rec) {
     (data.percent || 0) >= 88 ? "upload_document" : "typing");
   const percent = Math.max(rec.lastPercent || 2, data.percent || 40);
   const stage = data.stage || rec.lastStage || "Build চলছে";
-  if (rec.messageId && (percent !== rec.lastPercent || stage !== rec.lastStage)) {
-    await tgCall(env, "editMessageText", { chat_id: rec.chatId,
-      message_id: rec.messageId,
-      text: tgProgressText(rec.appName, percent, stage) });
-    rec.lastPercent = percent;
-    rec.lastStage = stage;
-    if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put(key,
-      JSON.stringify(rec), { expirationTtl: 3600 });
+  const changed = percent !== rec.lastPercent || stage !== rec.lastStage;
+  rec.lastPercent = percent;
+  rec.lastStage = stage;
+  // Percent বাড়লেই edit; edit ব্যর্থ/throttle হলে shownPercent এগোবে না,
+  // তাই পরের poll-এ একই percent আবার দেখানোর চেষ্টা হবে — message-এ
+  // percent আটকে থাকবে না, APK দেওয়া পর্যন্ত উঠতেই থাকবে।
+  let shownChanged = false;
+  if (rec.messageId && percent > (rec.shownPercent || 0)
+      && await tgEditProgress(env, rec.chatId, rec.messageId,
+        rec.appName, percent)) {
+    rec.shownPercent = percent;
+    shownChanged = true;
   }
+  if ((changed || shownChanged) && env.RATE_LIMIT_KV)
+    await env.RATE_LIMIT_KV.put(key,
+      JSON.stringify(rec), { expirationTtl: 3600 });
   return false;
 }
 // Build শুরুর পরপরই প্রায় ১ মিনিট ধরে ৪-৫ সেকেন্ড পরপর update।
