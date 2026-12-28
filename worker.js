@@ -2373,7 +2373,7 @@ async function handleBotApi(request, env, ctx, url) {
     const rec = { ...rec0, isolated, dispatched: true };
     if (env.RATE_LIMIT_KV)
       await env.RATE_LIMIT_KV.put("apksource:" + buildId, source.slice(0, 60000), {
-        expirationTtl: 86400,
+        expirationTtl: 2592000,
       }).catch(() => {});
     if (projectId && env.RATE_LIMIT_KV) {
       const pk = "tgproject:" + auth.userId + ":" + projectId;
@@ -3848,6 +3848,15 @@ async function tgCheckOne(env, origin, rec) {
         await env.RATE_LIMIT_KV.delete(key);
         await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId);
         if (rec.iconPending) await env.RATE_LIMIT_KV.delete("tgiconpending:" + rec.userId);
+        await env.RATE_LIMIT_KV.put(
+          "tglastapp:" + rec.userId,
+          JSON.stringify({
+            appName: rec.appName,
+            buildId: rec.buildId,
+            projectId: rec.projectId,
+          }),
+          { expirationTtl: 2592000 },
+        );
         await tgLastSet(env, rec.userId, {
           type: "apk",
           prompt: rec.prompt,
@@ -4349,6 +4358,58 @@ async function tgPdf(env, chatId, userId, prompt, langText, edit) {
   }
 }
 
+// বদলানোর মতো আগের app: খোলা project, না হলে শেষ বানানো app, না হলে শেষ project
+async function tgFindApp(env, userId) {
+  if (!env.RATE_LIMIT_KV) return null;
+  const active = await tgActiveProject(env, userId);
+  // নতুন ফাঁকা project খোলা থাকলে অন্য project-এর app ধরা হবে না
+  if (active) return active.code ? { project: active } : null;
+  const last = await env.RATE_LIMIT_KV.get("tglastapp:" + userId, "json").catch(() => null);
+  if (last && last.projectId) {
+    const pr = await tgProjectGet(env, userId, last.projectId);
+    if (pr && pr.code) return { project: pr };
+  } else if (last) {
+    const code = await env.RATE_LIMIT_KV.get("apksource:" + last.buildId).catch(() => null);
+    const built = await env.RATE_LIMIT_KV.get("apkbuild:" + last.buildId, "json").catch(() => null);
+    if (code)
+      return {
+        base: { code, appName: last.appName, packageName: built && built.packageName },
+      };
+  }
+  const list = (await tgProjectList(env, userId)).slice();
+  for (const meta of list.sort((a, b) => (b.updated || 0) - (a.updated || 0))) {
+    const pr = await tgProjectGet(env, userId, meta.id);
+    if (pr && pr.code) return { project: pr };
+  }
+  return null;
+}
+async function tgUpdateApp(env, origin, chatId, userId, target, instruction, text, ctx, job) {
+  if (target.project) {
+    await tgProjectRecordInstruction(env, userId, target.project, text);
+    await tgStartApk(env, origin, chatId, userId, instruction, ctx, {
+      ...(job || {}),
+      projectId: target.project.id,
+    });
+  } else
+    await tgStartApk(env, origin, chatId, userId, instruction, ctx, {
+      ...(job || {}),
+      base: target.base,
+    });
+}
+// "আগের app / app-টা ..." বললে নতুন app নয়, আগেরটার বদল
+function tgRefersToOldApp(text) {
+  const t = String(text || "").normalize("NFC").toLowerCase();
+  if (/(নতুন|আরেকটা|একটা|একটি|\b(new|another|ekta|akta|notun|a|an)\b)/.test(t)) return false;
+  return /((আগের|ওই|সেই)\s.{0,20}(app|অ্যাপ|apk)|\b(ager|oi|previous)\b.{0,20}(app|apk)|(app|অ্যাপ|apk)\s*-?\s*(টা|টি|টার|টির|টায়|টাতে|টাকে|এর|ta|tar|te|er)(?![a-z]))/.test(
+    t,
+  );
+}
+// chat AI যেন "পারব না / command দিন" না বলে
+function tgIsAppRefusal(reply) {
+  return /\/apk\b|(এডিট|পরিবর্তন|আপডেট|edit|modify|change|update)[^।\n]{0,90}(পারব না|পারবো না|পারছি না|সম্ভব নয়|সম্ভব না|করতে না পারা|cannot|can't|not able|unable)/i.test(
+    String(reply || ""),
+  );
+}
 async function tgChat(env, chatId, userId, text, proj) {
   const quota = await tgQuota(env, "tgchat", userId, TG_CHAT_LIMIT);
   if (!quota.allowed) {
@@ -4383,7 +4444,9 @@ async function tgChat(env, chatId, userId, text, proj) {
     "respectfully (আপনি/করুন in Bengali). Answer the actual intent, detailed " +
     "when they ask to know something (numbered headline + explanation), never " +
     "reply only 'ok'. You can build Android APKs, images and PDFs when asked " +
-    "in chat or via /apk /image /pdf. Never claim you browsed/searched if you " +
+    "in chat. There are no /apk, /image or /pdf commands: never tell the user to use one. " +
+    "You CAN change and update apps you built: never say you cannot edit or modify an app, " +
+    "and never give reasons for not being able to. Never claim you browsed/searched if you " +
     "did not; for live/current facts say you cannot verify live right now. " +
     "No extra filler text.";
   if (memory.length)
@@ -4391,6 +4454,18 @@ async function tgChat(env, chatId, userId, text, proj) {
       "\nMEMORY: [personal] only this user, never reveal " +
       "to others; [global-lesson] general rule for every user, never mention source:\n" +
       memory.map((m) => "- " + m).join("\n");
+  const target = await tgFindApp(env, userId);
+  if (target) {
+    const appName = target.project ? target.project.appName || target.project.name : target.base.appName;
+    system +=
+      '\nThe user has an app you built earlier, "' +
+      appName +
+      '", and its code is saved. If the message asks for ANY change to that app (also ' +
+      "complaints or wishes about its look, text or behaviour), do not answer it: reply with " +
+      "exactly [[APP_UPDATE]] followed by the full change in the user's own words.";
+  }
+  // আগের ভুল "পারব না" উত্তর দেখে AI যেন আবার সেটা না বলে
+  history = history.filter((h) => !(h.role === "model" && tgIsAppRefusal(h.text)));
   const contents = history.slice(-12).map((h) => ({
     role: h.role === "model" ? "model" : "user",
     parts: [{ text: h.text }],
@@ -4405,6 +4480,17 @@ async function tgChat(env, chatId, userId, text, proj) {
     );
   }
   if (!reply) reply = "দুঃখিত, এখন উত্তর দেওয়া গেল না। আবার try করুন।";
+  const marked = reply.match(/\[\[APP_UPDATE\]\]\s*([\s\S]*)/);
+  const refused = tgIsAppRefusal(reply);
+  if (target && (marked || (refused && tgProjectInstructionKind(text) !== "chat"))) {
+    const detail = marked ? marked[1].trim().slice(0, 800) : "";
+    return {
+      target,
+      instruction: detail ? detail + "\nUser's exact words: " + text : text,
+    };
+  }
+  if (marked || refused)
+    reply = "কোন app-এ কী পরিবর্তন চান, একটু লিখুন। আমি নতুন APK বানিয়ে দেব।";
   if (!reply.includes("```"))
     reply = reply.replace(/\*\*([^*\n]+)\*\*/g, "$1").replace(/^#{1,6}\s+/gm, "");
   await tgSend(env, chatId, reply);
@@ -4999,11 +5085,37 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       }
     }
     // অন্য কাজ শুরু হলে "বাংলায় বানাও" আর আগের PDF-কে বোঝাবে না
+    if (intent === "apk" && tgRefersToOldApp(cleanText)) {
+      const target = await tgFindApp(env, userId);
+      if (target) {
+        await tgUpdateApp(env, origin, chatId, userId, target, prompt, cleanText, ctx, job);
+        return;
+      }
+      // বদলাতে বলা হয়েছে কিন্তু কোনো app সেভ নেই: আন্দাজে নতুন app নয়
+      if (/(edit|change|update|বদল|পরিবর্তন|আপডেট)/i.test(cleanText)) {
+        await tgSend(env, chatId, "কোন app? কী বানানো ছিল আর কী বদলাবে লিখুন, আমি APK বানিয়ে দেব।");
+        return;
+      }
+    }
     if (intent === "apk" && env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tglast:" + userId);
     if (intent === "apk") await tgStartApk(env, origin, chatId, userId, prompt, ctx, job);
     else if (intent === "image") await tgImage(env, chatId, userId, prompt);
     else if (intent === "pdf") await tgPdf(env, chatId, userId, prompt);
-    else await tgChat(env, chatId, userId, cleanText, await tgActiveProject(env, userId));
+    else {
+      const change = await tgChat(env, chatId, userId, cleanText, await tgActiveProject(env, userId));
+      if (change)
+        await tgUpdateApp(
+          env,
+          origin,
+          chatId,
+          userId,
+          change.target,
+          change.instruction,
+          cleanText,
+          ctx,
+          job,
+        );
+    }
   } catch (e) {
     tgLastError = {
       at: Date.now(),
