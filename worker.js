@@ -4069,6 +4069,18 @@ async function tgGenerateImage(env, prompt, source) {
       }
     } catch {}
   }
+  if (env.AI && typeof env.AI.run === "function" && source) {
+    // Free edit: Cloudflare FLUX.2 klein, ager chobitai edit kore
+    try {
+      const out = await env.AI.run("@cf/black-forest-labs/flux-2-klein-4b", {
+        prompt: "Edit this exact picture. Keep everything else the same. Apply fully: " + source.instruction,
+        image_b64: source.b64, width: 1024, height: 1024 });
+      if (out && typeof out.image === "string")
+        return { edited: true, bytes: b64decode(out.image), mime: "image/jpeg" };
+      if (out instanceof ArrayBuffer || ArrayBuffer.isView(out))
+        return { edited: true, bytes: out, mime: "image/png" };
+    } catch {}
+  }
   if (env.AI && typeof env.AI.run === "function") {
     try {
       const out = await env.AI.run(CF_IMAGE_MODEL, { prompt, steps: 4 });
