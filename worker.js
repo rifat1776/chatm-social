@@ -4927,7 +4927,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
         const item = { id, text, file_id: file ? file.file_id : null, file_type: file ? file.type : null, file_name: file ? file.file_name || null : null, mime_type: file ? file.mime_type || null : null, at: Date.now(), status: "pending", chat_id: chatId };
         if (env.RATE_LIMIT_KV)
           await env.RATE_LIMIT_KV.put("museinbox:" + id, JSON.stringify(item), { expirationTtl: 604800 }).catch(() => {});
-        await tgSend(env, chatId, "পেয়েছি, Muse বানাচ্ছে…");
+        await tgSend(env, chatId, "বানাচ্ছি…");
         return;
       }
     }
