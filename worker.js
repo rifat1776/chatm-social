@@ -2882,12 +2882,13 @@ async function handleTelegramSetup(request, env, url) {
     allowed_updates: ["message", "callback_query"],
     drop_pending_updates: false,
   });
-  // Bot command শুধু দুটি: /start আর /admin help। বাকি সব কাজ
-  // নিচের button (New app project/Projects/Image/PDF/Chat) দিয়ে হবে।
+  // Bot command: /start, /admin help আর /muse (Muse mode, শুধু Rifat)।
+  // বাকি সব কাজ নিচের button (New app project/Projects/Image/PDF/Chat) দিয়ে হবে।
   await tgCall(env, "setMyCommands", {
     commands: [
       { command: "start", description: "শুরু করুন" },
       { command: "admin", description: "Admin help" },
+      { command: "muse", description: "Muse mode on/off (only Rifat)" },
     ],
   });
   await tgCall(env, "setMyDescription", {
