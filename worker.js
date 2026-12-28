@@ -4406,7 +4406,7 @@ function tgRefersToOldApp(text) {
 }
 // chat AI যেন "পারব না / command দিন" না বলে
 function tgIsAppRefusal(reply) {
-  return /\/apk\b|(এডিট|পরিবর্তন|আপডেট|edit|modify|change|update)[^।\n]{0,90}(পারব না|পারবো না|পারছি না|সম্ভব নয়|সম্ভব না|করতে না পারা|cannot|can't|not able|unable)/i.test(
+  return /\/(apk|image|pdf)\b|(এডিট|পরিবর্তন|আপডেট|edit|modify|change|update|ছবি|image|pdf|পিডিএফ)[^।\n]{0,90}(পারব না|পারবো না|পারছি না|সম্ভব নয়|সম্ভব না|করতে না পারা|cannot|can't|not able|unable)/i.test(
     String(reply || ""),
   );
 }
@@ -4445,8 +4445,10 @@ async function tgChat(env, chatId, userId, text, proj) {
     "when they ask to know something (numbered headline + explanation), never " +
     "reply only 'ok'. You can build Android APKs, images and PDFs when asked " +
     "in chat. There are no /apk, /image or /pdf commands: never tell the user to use one. " +
-    "You CAN change and update apps you built: never say you cannot edit or modify an app, " +
-    "and never give reasons for not being able to. Never claim you browsed/searched if you " +
+    "You CAN change and update apps, images and PDFs you built: never say you cannot " +
+    "edit or modify an app, image or PDF, and never give reasons for not being able to. " +
+    "If the user asks to change an earlier image or PDF, it will be edited and resent " +
+    "automatically; never tell them to start over or give a command. Never claim you browsed/searched if you " +
     "did not; for live/current facts say you cannot verify live right now. " +
     "No extra filler text.";
   if (memory.length)
