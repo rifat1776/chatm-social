@@ -4922,16 +4922,14 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     const chatId = msg.chat.id;
     const userId = "telegram-" + msg.from.id;
     const text = String(msg.text || msg.caption || "").trim();
-    // Muse mode: শুধু Rifat। অন্য সবার behavior আগের মতোই।
+    // Muse system: শুধু Rifat, সবসময়। কোনো toggle লাগবে না।
+    // অন্য সবার behavior আগের মতোই।
     if (msg.from.id === MUSE_OWNER_ID && msg.chat.type === "private") {
-      if (/^\/muse(@\w+)?\s*$/i.test(text)) {
-        const on = !(await museModeOn(env));
-        if (env.RATE_LIMIT_KV)
-          await env.RATE_LIMIT_KV.put("musemode:" + MUSE_OWNER_ID, on ? "1" : "0").catch(() => {});
-        await tgSend(env, chatId, on ? "✅ Muse mode on। কী বানাবো বলো। বন্ধ করতে আবার /muse" : "Muse mode off। এখন normal bot চলবে।", on ? museKeyboard() : tgKeyboard());
+      if (/^\/(start|muse)(@\w+)?\s*$/i.test(text)) {
+        await tgSend(env, chatId, "আমি তৈরি Rifat। কী বানাবো বলো।", museKeyboard());
         return;
       }
-      if (await museModeOn(env)) {
+      {
         const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
         let file = null;
         if (msg.photo && msg.photo.length) file = { file_id: msg.photo[msg.photo.length - 1].file_id, type: "photo" };
