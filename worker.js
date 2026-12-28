@@ -2783,10 +2783,14 @@ async function tgPdf(env, chatId, userId, prompt) {
   await tgCall(env, "sendChatAction", { chat_id: chatId, action: "upload_document" });
   const progress = await tgSend(env, chatId, "📄 PDF বানাচ্ছি… 10%");
   const doc = await geminiText(env, [{ role: "user", parts: [{ text:
-    "Write a complete, well-structured document for a PDF about the request below. " +
-    "First line: a short title in English. Then blank line, then the document in clear " +
-    "English with headings and paragraphs (PDF font supports English only). " +
-    "No markdown symbols. Request: " + prompt }] }], "");
+    "Write a complete, well-structured document for a PDF. The user's request may be " +
+    "in Bengali or Roman Bengali: understand the exact topic they named (for example " +
+    "'Hi niye Ekta pdf banao' means a PDF about the word/topic 'Hi' — greetings, " +
+    "meaning, uses) and write about THAT topic only, never a generic document about " +
+    "making documents. Even a very short topic must be expanded into a real document " +
+    "about it. First line: a short title in English naming the topic. Then blank line, " +
+    "then the document in clear English with headings and paragraphs (PDF font supports " +
+    "English only). No markdown symbols. Request: " + prompt }] }], "");
   if (!doc) { await tgSend(env, chatId, "❌ PDF বানানো গেল না, আবার try করুন।"); return; }
   const splitAt = doc.indexOf("\n");
   const title = (splitAt > 0 ? doc.slice(0, splitAt) : "Document").replace(/^#+\s*/, "").trim().slice(0, 80) || "Document";
