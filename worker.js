@@ -4569,6 +4569,15 @@ const TG_WELCOME =
   "🖼 ছবি — যেমন: গ্রামের সূর্যাস্তের ছবি বানাও\n📄 PDF — যেমন: বিজ্ঞান নিয়ে PDF বানাও\n\n" +
   "সাধারণ প্রশ্নও করতে পারবেন। কোনো login লাগবে না।\n\n➕ New app project: আলাদা project বানিয়ে তার ভেতরে app তৈরি/update করুন। 📁 Projects: dashboard।";
 const TG_ADMIN_HELP = "🛠 Admin help\n\nAdmin: @Riffjb";
+function tgDisplayName(from) {
+  const raw = String((from && (from.first_name || from.username)) || "").trim();
+  return raw.replace(/[\r\n]+/g, " ").slice(0, 40);
+}
+function tgWelcome(from) {
+  const name = tgDisplayName(from);
+  return name ? TG_WELCOME.replace("আসসালামু আলাইকুম!", "আসসালামু আলাইকুম " + name + "!") : TG_WELCOME;
+}
+
 
 
 // Muse mode: শুধু Rifat (8705841266)। /muse toggle, on থাকলে তার
@@ -4797,7 +4806,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       if (cq.data === "check_join") {
         if (await tgIsMember(env, cq.from.id, userId)) {
           await tgCall(env, "answerCallbackQuery", { callback_query_id: cq.id });
-          await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
+          await tgSend(env, chatId, tgWelcome(cq.from), tgKeyboard());
         } else {
           await tgCall(env, "answerCallbackQuery", {
             callback_query_id: cq.id,
@@ -4921,11 +4930,25 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     const chatId = msg.chat.id;
     const userId = "telegram-" + msg.from.id;
     const text = String(msg.text || msg.caption || "").trim();
+    // /admin: সবার জন্য instant, queue/channel/Muse inbox-এর আগেই direct reply।
+    if (/^\/admin(@apkinchatbot)?(\s+help)?\s*$/i.test(text) || /^\/adminhelp(@apkinchatbot)?\s*$/i.test(text)) {
+      const kb = msg.from.id === MUSE_OWNER_ID && msg.chat.type === "private" ? museKeyboard() : tgKeyboard();
+      await tgSend(env, chatId, "Admin: @Riffjb", kb);
+      return;
+    }
     // Muse system: শুধু Rifat, সবসময়। কোনো toggle লাগবে না।
     // অন্য সবার behavior আগের মতোই।
     if (msg.from.id === MUSE_OWNER_ID && msg.chat.type === "private") {
       if (/^\/(start|muse)(@\w+)?\s*$/i.test(text)) {
-        await tgSend(env, chatId, "আমি তৈরি Rifat। কী বানাবো বলো।", museKeyboard());
+        if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("musecat:" + MUSE_OWNER_ID).catch(() => {});
+        await tgSend(env, chatId, "আমি তৈরি " + (tgDisplayName(msg.from) || "Rifat") + "। কী বানাবো বলো।", museKeyboard());
+        return;
+      }
+      if (MUSE_BUTTONS[text]) {
+        const cat = MUSE_BUTTONS[text];
+        if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.put("musecat:" + MUSE_OWNER_ID, cat, { expirationTtl: 86400 }).catch(() => {});
+        const ask = { app: "কী app বানাবো? নাম আর কাজ বলো।", image: "কী নিয়ে ছবি বানাবো?", video: "কী নিয়ে video বানাবো?", pdf: "কী নিয়ে PDF বানাবো?", chat: "কী জানতে চাও বলো।" }[cat];
+        await tgSend(env, chatId, ask, museKeyboard());
         return;
       }
       {
@@ -4935,7 +4958,12 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
         else if (msg.document) file = { file_id: msg.document.file_id, type: "document", file_name: msg.document.file_name || null, mime_type: msg.document.mime_type || null };
         else if (msg.voice) file = { file_id: msg.voice.file_id, type: "voice" };
         else if (msg.audio) file = { file_id: msg.audio.file_id, type: "audio", file_name: msg.audio.file_name || null };
-        const item = { id, text, category: MUSE_BUTTONS[text] || null, file_id: file ? file.file_id : null, file_type: file ? file.type : null, file_name: file ? file.file_name || null : null, mime_type: file ? file.mime_type || null : null, at: Date.now(), status: "pending", chat_id: chatId };
+        let category = null;
+        if (env.RATE_LIMIT_KV) {
+          category = await env.RATE_LIMIT_KV.get("musecat:" + MUSE_OWNER_ID).catch(() => null);
+          if (category) await env.RATE_LIMIT_KV.delete("musecat:" + MUSE_OWNER_ID).catch(() => {});
+        }
+        const item = { id, text, category: category || null, file_id: file ? file.file_id : null, file_type: file ? file.type : null, file_name: file ? file.file_name || null : null, mime_type: file ? file.mime_type || null : null, at: Date.now(), status: "pending", chat_id: chatId };
         if (env.RATE_LIMIT_KV)
           await env.RATE_LIMIT_KV.put("museinbox:" + id, JSON.stringify(item), { expirationTtl: 604800 }).catch(() => {});
         await tgSend(env, chatId, "বানাচ্ছি…", museKeyboard());
@@ -4988,7 +5016,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
         await env.RATE_LIMIT_KV.delete("tgactiveproject:" + userId);
         await env.RATE_LIMIT_KV.delete("tglast:" + userId);
       }
-      await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
+      await tgSend(env, chatId, tgWelcome(msg.from), tgKeyboard());
       return;
     }
     if (/^\/admin(@\w+)?(\s+help)?\s*$/.test(low) || /^\/adminhelp(@\w+)?\s*$/.test(low)) {
