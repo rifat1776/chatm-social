@@ -2055,7 +2055,7 @@ async function handleBotApi(request, env, ctx, url) {
       "fields, never mutable locals captured by anonymous inner classes or " +
       "lambdas - that is the most common compile failure; double-check every " +
       "variable used inside a click listener is a field or final.";
-    const prevCode = auth.admin ? String(body.prevCode || "").slice(0, 14000) : "";
+    const prevCode = auth.admin ? String(body.prevCode || "").slice(0, 60000) : "";
     const projectContext = auth.admin ? String(body.projectContext || "").slice(0, 3000) : "";
     let sysFull = prevCode
       ? sys +
@@ -2629,6 +2629,16 @@ async function tgQuota(env, kind, userId, limit) {
   await env.RATE_LIMIT_KV.put(key, String(used + 1), { expirationTtl: 172800 });
   return { allowed: true, used: used + 1, limit };
 }
+async function tgRefund(env, kind, userId) {
+  if (isDeveloper(env, userId) || !env.RATE_LIMIT_KV) return;
+  const key = `${kind}:${dhakaDateKey(new Date())}:${userId}`;
+  const used = Number(await env.RATE_LIMIT_KV.get(key)) || 0;
+  if (used > 0) await env.RATE_LIMIT_KV.put(key, String(used - 1), { expirationTtl: 172800 });
+}
+async function tgDropProgress(env, chatId, progress) {
+  if (progress && progress.result)
+    await tgCall(env, "deleteMessage", { chat_id: chatId, message_id: progress.result.message_id });
+}
 async function tgUsed(env, kind, userId) {
   if (!env.RATE_LIMIT_KV) return 0;
   return Number(await env.RATE_LIMIT_KV.get(`${kind}:${dhakaDateKey(new Date())}:${userId}`)) || 0;
@@ -2676,6 +2686,7 @@ async function tgSetMode(env, userId, mode) {
     await env.RATE_LIMIT_KV.put("tgmode:" + userId, mode, { expirationTtl: 600 });
 }
 async function tgGetMode(env, userId) {
+  if (env.MEMORY_DB && env.RATE_LIMIT_KV) return await env.RATE_LIMIT_KV.get("tgmode:" + userId);
   const hit = tgModeCache.get(userId);
   if (hit && Date.now() - hit.at < 600000) return hit.mode;
   if (env.RATE_LIMIT_KV) return await env.RATE_LIMIT_KV.get("tgmode:" + userId);
@@ -2698,7 +2709,8 @@ async function tgIsMember(env, telegramUserId, userId) {
     }
   }
   // Bot-কে @Rifatworkplace channel-এ admin থাকতে হবে, নাহলে check হবে না।
-  const r = await tgCall(env, "getChatMember", { chat_id: TG_CHANNEL, user_id: telegramUserId });
+  let r = await tgCall(env, "getChatMember", { chat_id: TG_CHANNEL, user_id: telegramUserId });
+  if (!r) r = await tgCall(env, "getChatMember", { chat_id: TG_CHANNEL, user_id: telegramUserId });
   const m = r && r.result;
   const ok = Boolean(
     m &&
@@ -2943,6 +2955,16 @@ async function geminiText(env, contents, system) {
   return "";
 }
 
+function tgIsSmallTalk(text) {
+  return /^(hi+|hello|hey|hlw|assalamu ?alaikum|আসসালামু ?আলাইকুম|সালাম|হাই|হ্যালো|thanks?|thank you|ধন্যবাদ|ok|okay|আচ্ছা|ঠিক আছে|kemon (acho|achen)|কেমন আছ(ো|েন)?|ki (holo|obostha|khobor)|কি (হলো|খবর))[\s.!?।]*$/i.test(
+    String(text || "").trim(),
+  );
+}
+function tgIsAboutMaker(text) {
+  return /((তোমাকে|আপনাকে) কে (তৈরি|বান)|কে (তোমাকে|আপনাকে) (তৈরি|বান)|(তোমার|আপনার) (ডেভেলপার|developer)|who (made|created|built|developed) (you|this bot)|your developer|(tomake|apnake) ke (ban|toiri|tairi)|ke (tomake|apnake) (ban|toiri|tairi)|(tomar|apnar) developer)/i.test(
+    String(text || ""),
+  );
+}
 function tgIntent(text) {
   const t = String(text || "").trim();
   const low = t.toLowerCase();
@@ -2951,6 +2973,13 @@ function tgIntent(text) {
       low,
     );
   if (!make) return "chat";
+  // "কীভাবে app বানাব বলে দাও" প্রশ্ন, build-এর নির্দেশ নয়
+  const asksHow = /(কিভাবে|কীভাবে|kivabe|kibhabe|how to|how do|how can)/.test(low);
+  const order =
+    /(বানাও|বানিয়ে দাও|তৈরি করো|তৈরি করে দাও|banao|banaw|baniye dao|^(make|build|create|generate)\b)/.test(
+      low,
+    );
+  if (asksHow && !order) return "chat";
   if (
     /(apk|android app|অ্যাপ|এপ বান|app বান|app banao|app banaw|application)/.test(low) &&
     !/(ছবি|image|pdf)/.test(low)
@@ -3605,6 +3634,7 @@ async function tgStartApk(env, origin, chatId, userId, prompt, ctx, job) {
     userId,
     appName,
     phase: "dispatched",
+    iconPending: Boolean(!proj && job && job.iconB64),
     projectId: proj ? proj.id : undefined,
     prompt: String(prompt || "").slice(0, 500),
     created: Date.now(),
@@ -3805,6 +3835,7 @@ async function tgCheckOne(env, origin, rec) {
       if (env.RATE_LIMIT_KV) {
         await env.RATE_LIMIT_KV.delete(key);
         await env.RATE_LIMIT_KV.delete("tgbuilding:" + rec.userId);
+        if (rec.iconPending) await env.RATE_LIMIT_KV.delete("tgiconpending:" + rec.userId);
       }
       return true;
     }
@@ -3842,7 +3873,14 @@ async function tgCheckOne(env, origin, rec) {
       await env.RATE_LIMIT_KV.put(key, JSON.stringify({ ...rec, retried: true }), {
         expirationTtl: 3600,
       }).catch(() => {});
+    const retryProj = rec.projectId ? await tgProjectGet(env, rec.userId, rec.projectId) : null;
+    const oldIcon = env.RATE_LIMIT_KV
+      ? await env.RATE_LIMIT_KV.get("apkicon:" + rec.buildId, "json").catch(() => null)
+      : null;
     const { data: rd } = await tgInternalApi(env, origin, "/v1/apk/build", "POST", rec.userId, {
+      prevCode: (retryProj && retryProj.code) || undefined,
+      iconB64: (oldIcon && oldIcon.b64) || undefined,
+      iconMime: (oldIcon && oldIcon.mime) || undefined,
       prompt: retryPrompt,
       appName: rec.appName,
       userId: rec.userId,
@@ -4015,6 +4053,8 @@ async function tgImage(env, chatId, userId, prompt) {
   ).catch(() => "");
   const img = await tgGenerateImage(env, (enPrompt || prompt).slice(0, 1500));
   if (!img) {
+    await tgDropProgress(env, chatId, progress);
+    await tgRefund(env, "tgimage", userId);
     await tgSend(env, chatId, "❌ ছবি বানানো গেল না, আবার try করুন।");
     return;
   }
@@ -4033,7 +4073,12 @@ async function tgImage(env, chatId, userId, prompt) {
     "chatm-image." + (img.mime.includes("png") ? "png" : "jpg"),
     img.mime,
   );
-  if (!sent || !sent.ok) await tgSend(env, chatId, "❌ ছবি পাঠানো গেল না, আবার try করুন।");
+  if (!sent || !sent.ok) {
+    await tgDropProgress(env, chatId, progress);
+    await tgRefund(env, "tgimage", userId);
+    await tgSend(env, chatId, "❌ ছবি পাঠানো গেল না, আবার try করুন।");
+  }
+  if (sent && sent.ok) await tgDropProgress(env, chatId, progress);
 }
 
 function tgMakePdf(title, bodyText) {
@@ -4141,6 +4186,8 @@ async function tgPdf(env, chatId, userId, prompt) {
     "",
   );
   if (!doc) {
+    await tgDropProgress(env, chatId, progress);
+    await tgRefund(env, "tgpdf", userId);
     await tgSend(env, chatId, "❌ PDF বানানো গেল না, আবার try করুন।");
     return;
   }
@@ -4173,7 +4220,12 @@ async function tgPdf(env, chatId, userId, prompt) {
     filename + ".pdf",
     "application/pdf",
   );
-  if (!sent || !sent.ok) await tgSend(env, chatId, "❌ PDF পাঠানো গেল না, আবার try করুন।");
+  if (!sent || !sent.ok) {
+    await tgDropProgress(env, chatId, progress);
+    await tgRefund(env, "tgpdf", userId);
+    await tgSend(env, chatId, "❌ PDF পাঠানো গেল না, আবার try করুন।");
+  }
+  if (sent && sent.ok) await tgDropProgress(env, chatId, progress);
 }
 
 async function tgChat(env, chatId, userId, text, proj) {
@@ -4232,6 +4284,8 @@ async function tgChat(env, chatId, userId, text, proj) {
     );
   }
   if (!reply) reply = "দুঃখিত, এখন উত্তর দেওয়া গেল না। আবার try করুন।";
+  if (!reply.includes("```"))
+    reply = reply.replace(/\*\*([^*\n]+)\*\*/g, "$1").replace(/^#{1,6}\s+/gm, "");
   await tgSend(env, chatId, reply);
   history.push(
     { role: "user", text: text.slice(0, 1000) },
@@ -4325,7 +4379,20 @@ async function handleTelegramWebhook(request, env, ctx, url) {
   // Fast path: command/button/chat queue-তে যাবে না (queue-তে ৫ সেকেন্ড
   // পর্যন্ত অপেক্ষা হতো)। শুধু লম্বা কাজ (APK/image/PDF) queue-তে যাবে।
   const msgText = String((update.message && (update.message.text || update.message.caption)) || "");
-  const longWork = !update.callback_query && ["apk", "image", "pdf"].includes(tgIntent(msgText));
+  const sender = update.message && update.message.from;
+  const plain = msgText.trim();
+  let pendingMode = null;
+  if (
+    sender &&
+    plain &&
+    !plain.startsWith("/") &&
+    !TG_BUTTONS[plain.toLowerCase()] &&
+    !tgIsSmallTalk(plain)
+  )
+    pendingMode = await tgGetMode(env, "telegram-" + sender.id).catch(() => null);
+  const longWork =
+    !update.callback_query &&
+    [tgIntent(msgText), pendingMode].some((x) => ["apk", "image", "pdf"].includes(x));
   if (longWork && env.TG_QUEUE && typeof env.TG_QUEUE.send === "function") {
     try {
       await env.TG_QUEUE.send({ update, job });
@@ -4441,6 +4508,8 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
         const parts = String(cq.data).split(":");
         const act = parts[1],
           pid = parts[2] || "";
+        // অন্য button চাপলে আগের অপেক্ষমাণ mode বাতিল
+        if (act !== "new") await tgClearMode(env, userId);
         if (act === "new") {
           await tgSetMode(env, userId, "newproject");
           await tgSend(env, chatId, "➕ নতুন project-এর নাম লিখুন — যেমন: Calculator App");
@@ -4562,6 +4631,8 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     const isGroup = msg.chat.type !== "private";
     const mentioned = /@apkinchatbot\b/i.test(text) || text.startsWith("/");
     if (isGroup && !mentioned) return;
+    const to = text.match(/^\/\w+@(\w+)/);
+    if (to && to[1].toLowerCase() !== "apkinchatbot") return;
     const cleanText = text.replace(/@apkinchatbot\b/gi, "").trim();
     const low = cleanText.toLowerCase();
     if (!(await tgIsMember(env, msg.from.id, userId))) {
@@ -4569,7 +4640,8 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       return;
     }
     if (/^\/start(@\w+)?\b/.test(low)) {
-      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgmode:" + userId).catch(() => {});
+      await tgClearMode(env, userId);
+      if (env.RATE_LIMIT_KV) await env.RATE_LIMIT_KV.delete("tgactiveproject:" + userId);
       await tgSend(env, chatId, TG_WELCOME, tgKeyboard());
       return;
     }
@@ -4644,6 +4716,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     }
     const buttonMode = TG_BUTTONS[low];
     if (buttonMode === "projects") {
+      await tgClearMode(env, userId);
       await tgProjectDashboard(env, chatId, userId);
       return;
     }
@@ -4667,10 +4740,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
       }
       return;
     }
-    if (
-      /(ডেভেলপার|developer|কে তৈরি|কে বানিয়|who made|who created|tomake ke)/i.test(cleanText) &&
-      /(কে|who|সম্পর্কে|about)/i.test(cleanText)
-    ) {
+    if (tgIsAboutMaker(cleanText)) {
       await tgSend(env, chatId, "আমাকে তৈরি করেছেন Rifat Hossain।");
       return;
     }
@@ -4688,6 +4758,16 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
         await tgStartApk(env, origin, chatId, userId, tgProjectRetryPrompt(pr), ctx, job);
         return;
       }
+      const last = env.RATE_LIMIT_KV
+        ? await env.RATE_LIMIT_KV.get("tglastfail:" + userId, "json").catch(() => null)
+        : null;
+      if (last && last.prompt && !last.projectId) {
+        await tgStartApk(env, origin, chatId, userId, last.prompt, ctx, {
+          ...(job || {}),
+          appName: last.appName || undefined,
+        });
+        return;
+      }
       await tgSend(env, chatId, "কোন project-এর app আবার বানাব?", tgKeyboard());
       return;
     }
@@ -4696,11 +4776,12 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     {
       const mode = await tgGetMode(env, userId);
       if (mode) {
+        // অভিবাদন/ছোট কথা কখনো ছবি, PDF বা app-এর বিষয় হবে না
         // Mode একবারই ব্যবহার হবে: সরাসরি APK/image/PDF চাইলেও mode মুছে
         // যাবে, নাহলে পরের সাধারণ message ("ki holo") আবার My App build
         // শুরু করে দিত।
         await tgClearMode(env, userId);
-        if (intent === "chat" && !cleanText.startsWith("/")) {
+        if (intent === "chat" && !cleanText.startsWith("/") && !tgIsSmallTalk(cleanText)) {
           intent = mode;
           prompt = cleanText;
         }
