@@ -2622,6 +2622,20 @@ function tgKeyboard() {
     },
   };
 }
+function museKeyboard() {
+  return {
+    reply_markup: {
+      keyboard: [
+        [{ text: "📱 App" }, { text: "🖼 ছবি" }],
+        [{ text: "🎬 Video" }, { text: "📄 PDF" }],
+        [{ text: "💬 Chat" }],
+      ],
+      resize_keyboard: true,
+      is_persistent: true,
+    },
+  };
+}
+const MUSE_BUTTONS = { "📱 App": "app", "🖼 ছবি": "image", "🎬 Video": "video", "📄 PDF": "pdf", "💬 Chat": "chat" };
 const TG_BUTTONS = {
   "➕ new app project": "newproject",
   "➕ new project": "newproject",
@@ -4608,7 +4622,7 @@ async function handleMuseReply(request, env) {
     });
     if ((!sent || !sent.ok) && body.text) sent = await tgSend(env, chatId, String(body.text));
   } else if (body.text) {
-    sent = await tgSend(env, chatId, String(body.text));
+    sent = await tgSend(env, chatId, String(body.text), museKeyboard());
   }
   if (!sent || !sent.ok) return json(env, { ok: false, error: "Telegram-এ পাঠানো গেল না" }, 502);
   if (env.RATE_LIMIT_KV) {
@@ -4914,7 +4928,7 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
         const on = !(await museModeOn(env));
         if (env.RATE_LIMIT_KV)
           await env.RATE_LIMIT_KV.put("musemode:" + MUSE_OWNER_ID, on ? "1" : "0").catch(() => {});
-        await tgSend(env, chatId, on ? "✅ Muse mode on। এখন যা লিখবে Muse বানিয়ে দেবে। বন্ধ করতে আবার /muse" : "Muse mode off। এখন normal bot চলবে।", tgKeyboard());
+        await tgSend(env, chatId, on ? "✅ Muse mode on। কী বানাবো বলো। বন্ধ করতে আবার /muse" : "Muse mode off। এখন normal bot চলবে।", on ? museKeyboard() : tgKeyboard());
         return;
       }
       if (await museModeOn(env)) {
@@ -4924,10 +4938,10 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
         else if (msg.document) file = { file_id: msg.document.file_id, type: "document", file_name: msg.document.file_name || null, mime_type: msg.document.mime_type || null };
         else if (msg.voice) file = { file_id: msg.voice.file_id, type: "voice" };
         else if (msg.audio) file = { file_id: msg.audio.file_id, type: "audio", file_name: msg.audio.file_name || null };
-        const item = { id, text, file_id: file ? file.file_id : null, file_type: file ? file.type : null, file_name: file ? file.file_name || null : null, mime_type: file ? file.mime_type || null : null, at: Date.now(), status: "pending", chat_id: chatId };
+        const item = { id, text, category: MUSE_BUTTONS[text] || null, file_id: file ? file.file_id : null, file_type: file ? file.type : null, file_name: file ? file.file_name || null : null, mime_type: file ? file.mime_type || null : null, at: Date.now(), status: "pending", chat_id: chatId };
         if (env.RATE_LIMIT_KV)
           await env.RATE_LIMIT_KV.put("museinbox:" + id, JSON.stringify(item), { expirationTtl: 604800 }).catch(() => {});
-        await tgSend(env, chatId, "বানাচ্ছি…");
+        await tgSend(env, chatId, "বানাচ্ছি…", museKeyboard());
         return;
       }
     }
