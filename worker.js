@@ -4024,12 +4024,15 @@ async function tgCheckPending(env, origin) {
 
 async function tgGenerateImage(env, prompt, source) {
   const deadline = Date.now() + 45000;
-  for (const key of rotatedKeys(env)) {
+  // Nano Banana 3 paid tier; free key-te edit fail hole porer model gulo try
+  const models = [GEMINI_IMAGE_MODEL, "gemini-nano-banana-2.1",
+    "gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"];
+  for (const model of models) for (const key of rotatedKeys(env)) {
     if (Date.now() > deadline) break;
     try {
       const up = await callGemini(
         key,
-        GEMINI_IMAGE_MODEL,
+        model,
         {
           contents: [
             {
