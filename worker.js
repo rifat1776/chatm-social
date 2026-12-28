@@ -377,6 +377,15 @@ export default {
     if (url.pathname === "/telegram/debug/clear" && request.method === "POST") {
       return handleTelegramDebugClear(request, env);
     }
+    if (url.pathname === "/muse/pending" && request.method === "GET") {
+      return handleMusePending(request, env);
+    }
+    if (url.pathname === "/muse/reply" && request.method === "POST") {
+      return handleMuseReply(request, env);
+    }
+    if (url.pathname === "/muse/ack" && request.method === "POST") {
+      return handleMuseAck(request, env);
+    }
 
     if (url.pathname.startsWith("/v1/")) {
       return handleBotApi(request, env, ctx, url);
@@ -4547,6 +4556,71 @@ const TG_WELCOME =
   "সাধারণ প্রশ্নও করতে পারবেন। কোনো login লাগবে না।\n\n➕ New app project: আলাদা project বানিয়ে তার ভেতরে app তৈরি/update করুন। 📁 Projects: dashboard।";
 const TG_ADMIN_HELP = "🛠 Admin help\n\nAdmin: @Riffjb";
 
+
+// Muse mode: শুধু Rifat (8705841266)। /muse toggle, on থাকলে তার
+// message Muse inbox-এ queue হয়, Gemini process করে না।
+const MUSE_OWNER_ID = 8705841266;
+async function museModeOn(env) {
+  if (!env.RATE_LIMIT_KV) return false;
+  return (await env.RATE_LIMIT_KV.get("musemode:" + MUSE_OWNER_ID).catch(() => null)) === "1";
+}
+async function museInboxList(env) {
+  if (!env.RATE_LIMIT_KV) return [];
+  const list = await env.RATE_LIMIT_KV.list({ prefix: "museinbox:", limit: 100 }).catch(() => null);
+  const items = [];
+  for (const k of (list && list.keys) || []) {
+    const it = await env.RATE_LIMIT_KV.get(k.name, "json").catch(() => null);
+    if (it && it.id) items.push(it);
+  }
+  return items.sort((a, b) => (a.at || 0) - (b.at || 0));
+}
+async function handleMusePending(request, env) {
+  const authError = checkAppToken(request, env);
+  if (authError) return authError;
+  const items = (await museInboxList(env)).filter((x) => x.status === "pending" || x.status === "processing");
+  return json(env, { ok: true, count: items.length, items });
+}
+async function handleMuseAck(request, env) {
+  const authError = checkAppToken(request, env);
+  if (authError) return authError;
+  const body = await request.json().catch(() => ({}));
+  if (!body.id || !env.RATE_LIMIT_KV) return json(env, { ok: false, error: "id লাগবে" }, 400);
+  const key = "museinbox:" + body.id;
+  const it = await env.RATE_LIMIT_KV.get(key, "json").catch(() => null);
+  if (!it) return json(env, { ok: false, error: "পাওয়া গেল না" }, 404);
+  it.status = "processing";
+  await env.RATE_LIMIT_KV.put(key, JSON.stringify(it), { expirationTtl: 604800 }).catch(() => {});
+  return json(env, { ok: true, id: body.id, status: "processing" });
+}
+async function handleMuseReply(request, env) {
+  const authError = checkAppToken(request, env);
+  if (authError) return authError;
+  const body = await request.json().catch(() => ({}));
+  if (!body.id) return json(env, { ok: false, error: "id লাগবে" }, 400);
+  const chatId = MUSE_OWNER_ID;
+  let sent = null;
+  if (body.fileUrl) {
+    sent = await tgCall(env, "sendDocument", {
+      chat_id: chatId,
+      document: String(body.fileUrl),
+      caption: body.text ? String(body.text).slice(0, 1000) : undefined,
+    });
+    if ((!sent || !sent.ok) && body.text) sent = await tgSend(env, chatId, String(body.text));
+  } else if (body.text) {
+    sent = await tgSend(env, chatId, String(body.text));
+  }
+  if (!sent || !sent.ok) return json(env, { ok: false, error: "Telegram-এ পাঠানো গেল না" }, 502);
+  if (env.RATE_LIMIT_KV) {
+    const key = "museinbox:" + body.id;
+    const it = await env.RATE_LIMIT_KV.get(key, "json").catch(() => null);
+    if (it) {
+      it.status = "done";
+      it.doneAt = Date.now();
+      await env.RATE_LIMIT_KV.put(key, JSON.stringify(it), { expirationTtl: 604800 }).catch(() => {});
+    }
+  }
+  return json(env, { ok: true, id: body.id, status: "done" });
+}
 async function handleTelegramWebhook(request, env, ctx, url) {
   if (!env.TELEGRAM_BOT_TOKEN) return json(env, { ok: false, error: "bot configured নয়" }, 503);
   const supplied = request.headers.get("x-telegram-bot-api-secret-token") || "";
@@ -4833,6 +4907,29 @@ async function processTelegramUpdate(env, ctx, origin, update, job) {
     const chatId = msg.chat.id;
     const userId = "telegram-" + msg.from.id;
     const text = String(msg.text || msg.caption || "").trim();
+    // Muse mode: শুধু Rifat। অন্য সবার behavior আগের মতোই।
+    if (msg.from.id === MUSE_OWNER_ID && msg.chat.type === "private") {
+      if (/^\/muse(@\w+)?\s*$/i.test(text)) {
+        const on = !(await museModeOn(env));
+        if (env.RATE_LIMIT_KV)
+          await env.RATE_LIMIT_KV.put("musemode:" + MUSE_OWNER_ID, on ? "1" : "0").catch(() => {});
+        await tgSend(env, chatId, on ? "✅ Muse mode on। এখন যা লিখবে Muse বানিয়ে দেবে। বন্ধ করতে আবার /muse" : "Muse mode off। এখন normal bot চলবে।", tgKeyboard());
+        return;
+      }
+      if (await museModeOn(env)) {
+        const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        let file = null;
+        if (msg.photo && msg.photo.length) file = { file_id: msg.photo[msg.photo.length - 1].file_id, type: "photo" };
+        else if (msg.document) file = { file_id: msg.document.file_id, type: "document", file_name: msg.document.file_name || null, mime_type: msg.document.mime_type || null };
+        else if (msg.voice) file = { file_id: msg.voice.file_id, type: "voice" };
+        else if (msg.audio) file = { file_id: msg.audio.file_id, type: "audio", file_name: msg.audio.file_name || null };
+        const item = { id, text, file_id: file ? file.file_id : null, file_type: file ? file.type : null, file_name: file ? file.file_name || null : null, mime_type: file ? file.mime_type || null : null, at: Date.now(), status: "pending", chat_id: chatId };
+        if (env.RATE_LIMIT_KV)
+          await env.RATE_LIMIT_KV.put("museinbox:" + id, JSON.stringify(item), { expirationTtl: 604800 }).catch(() => {});
+        await tgSend(env, chatId, "পেয়েছি, Muse বানাচ্ছে…");
+        return;
+      }
+    }
     // APK build চলছে: মাঝখানে message এলে কোনো reply নয়, চুপ থাকবে।
     // তবে /start আর /admin help-এ build progress দেখাবে, আর
     // stuck flag (pending নেই/পুরোনো) নিজে থেকে পরিষ্কার হবে।
