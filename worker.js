@@ -209,7 +209,7 @@ async function handleRControl(request, env, url) {
       storage: String(d.storage || "").slice(0, 60), ram: String(d.ram || "").slice(0, 60),
       ramPct: Number(d.ramPct) || 0, wifi: !!d.wifi, bluetooth: !!d.bluetooth,
       brightness: Number(d.brightness) || 0, volume: Number(d.volume) || 0,
-      charging: !!d.charging, accessibility: !!d.accessibility };
+      charging: !!d.charging, accessibility: !!d.accessibility, appVersion: Number(d.appVersion) || 0 };
     const list = (await readList()).filter((x) => x.deviceId !== dev.deviceId);
     list.push(dev);
     await kv.put("rcontrol:devices", JSON.stringify(list.slice(-50)), { expirationTtl: 30 * 86400 });
@@ -229,6 +229,7 @@ async function handleRControl(request, env, url) {
     const commandId = String(c.requestId || crypto.randomUUID()).replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
     q.push({ type: c.type, value: Number(c.value) || 0, ts: Date.now(), commandId });
     await kv.put(key, JSON.stringify(q.slice(-20)), { expirationTtl: 86400 });
+    if (c.type === "screenshot") await kv.put("rcontrol:shot:" + commandId, JSON.stringify({ deviceId: String(c.deviceId).slice(0,80), image: "", error: "", stage: "queued", ts: Date.now() }), { expirationTtl: 600 });
     return json(env, { ok: true, queued: q.length, commandId });
   }
   if (url.pathname === "/rcontrol/commands" && request.method === "GET") {
@@ -237,6 +238,10 @@ async function handleRControl(request, env, url) {
     const key = "rcontrol:cmd:" + id.slice(0, 80);
     let q = []; try { q = JSON.parse((await kv.get(key)) || "[]"); } catch {}
     if (q.length) await kv.delete(key);
+    for (const c of q) if (c.type === "screenshot" && c.commandId) {
+      let prev = null; try { prev = JSON.parse((await kv.get("rcontrol:shot:" + c.commandId)) || "null"); } catch {}
+      if (!prev || (!prev.image && !prev.error)) await kv.put("rcontrol:shot:" + c.commandId, JSON.stringify({ deviceId: id.slice(0,80), image: "", error: "", stage: "received", ts: Date.now() }), { expirationTtl: 600 });
+    }
     return json(env, { ok: true, commands: q });
   }
   if (url.pathname === "/rcontrol/screenshot" && request.method === "POST") {
@@ -247,7 +252,8 @@ async function handleRControl(request, env, url) {
     if (image.length > 1800000) return json(env, { ok: false, error: "image too large" }, 413);
     await kv.put("rcontrol:shot:" + cid, JSON.stringify({
       deviceId: String(d.deviceId || "").slice(0, 80), image,
-      error: String(d.error || "").slice(0, 200), ts: Date.now(),
+      error: String(d.error || "").slice(0, 200),
+      stage: String(d.stage || (image ? "done" : d.error ? "error" : "capturing")).slice(0, 40), ts: Date.now(),
     }), { expirationTtl: 600 });
     return json(env, { ok: true });
   }
@@ -256,7 +262,7 @@ async function handleRControl(request, env, url) {
     if (!cid) return json(env, { ok: false }, 400);
     let shot = null; try { shot = JSON.parse((await kv.get("rcontrol:shot:" + cid)) || "null"); } catch {}
     if (!shot) return json(env, { ok: true, ready: false });
-    return json(env, { ok: true, ready: true, image: shot.image || "", error: shot.error || "", ts: shot.ts || 0 });
+    return json(env, { ok: true, ready: !!(shot.image || shot.error), image: shot.image || "", error: shot.error || "", stage: shot.stage || "", ts: shot.ts || 0 });
   }
   if (url.pathname === "/rcontrol/remove" && request.method === "POST") {
     const d = await request.json().catch(() => null);
