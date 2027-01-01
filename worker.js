@@ -374,6 +374,7 @@ export default {
       });
     }
 
+    if (url.pathname === "/unrchat/setup") { const r=await fetch(`https://api.telegram.org/bot${env.UNRCHAT_BOT_TOKEN}/setWebhook`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:"https://chatm-server.rifathossainraa17.workers.dev/unrchat/webhook"})}); return new Response(await r.text(),{headers:{"Content-Type":"application/json"}}); }
     if (url.pathname === "/unrchat/webhook") { return handleUnRChat(request, env, ctx); }
     if (url.pathname.startsWith("/rcontrol/")) {
       return handleRControl(request, env, url);
