@@ -189,6 +189,60 @@ function safeKv(env) {
   return env;
 }
 
+// ---- R Control multi-device registry + command queue ----
+// POST /rcontrol/register {deviceId,name,model,battery} heartbeat
+// GET  /rcontrol/devices -> list with online by lastSeen (<5 min)
+// POST /rcontrol/command {deviceId,type,value} queue remote command
+// GET  /rcontrol/commands?deviceId=.. -> pending commands (clears queue)
+// POST /rcontrol/remove {deviceId} remove device (cleanup)
+async function handleRControl(request, env, url) {
+  const kv = env.RATE_LIMIT_KV;
+  if (!kv) return json(env, { ok: false, error: "store নেই" }, 503);
+  const readList = async () => { try { return JSON.parse((await kv.get("rcontrol:devices")) || "[]"); } catch { return []; } };
+  if (url.pathname === "/rcontrol/register" && request.method === "POST") {
+    const d = await request.json().catch(() => null);
+    if (!d || !d.deviceId) return json(env, { ok: false }, 400);
+    const dev = { deviceId: String(d.deviceId).slice(0, 80), name: String(d.name || "Device").slice(0, 80),
+      model: String(d.model || "").slice(0, 80), battery: Number(d.battery) || 0, lastSeen: Date.now() };
+    const list = (await readList()).filter((x) => x.deviceId !== dev.deviceId);
+    list.push(dev);
+    await kv.put("rcontrol:devices", JSON.stringify(list.slice(-50)), { expirationTtl: 30 * 86400 });
+    return json(env, { ok: true, devices: list.length });
+  }
+  if (url.pathname === "/rcontrol/devices" && request.method === "GET") {
+    const now = Date.now();
+    const list = await readList();
+    return json(env, { ok: true, devices: list.map((d) => ({ ...d, online: now - (d.lastSeen || 0) < 5 * 60 * 1000 })) });
+  }
+  if (url.pathname === "/rcontrol/command" && request.method === "POST") {
+    const c = await request.json().catch(() => null);
+    const allowed = ["flashlight", "brightness", "volume", "lock", "screenshot", "home", "back", "recents"];
+    if (!c || !c.deviceId || !allowed.includes(c.type)) return json(env, { ok: false }, 400);
+    const key = "rcontrol:cmd:" + String(c.deviceId).slice(0, 80);
+    let q = []; try { q = JSON.parse((await kv.get(key)) || "[]"); } catch {}
+    q.push({ type: c.type, value: Number(c.value) || 0, ts: Date.now() });
+    await kv.put(key, JSON.stringify(q.slice(-20)), { expirationTtl: 86400 });
+    return json(env, { ok: true, queued: q.length });
+  }
+  if (url.pathname === "/rcontrol/commands" && request.method === "GET") {
+    const id = url.searchParams.get("deviceId") || "";
+    if (!id) return json(env, { ok: false }, 400);
+    const key = "rcontrol:cmd:" + id.slice(0, 80);
+    let q = []; try { q = JSON.parse((await kv.get(key)) || "[]"); } catch {}
+    if (q.length) await kv.delete(key);
+    return json(env, { ok: true, commands: q });
+  }
+  if (url.pathname === "/rcontrol/remove" && request.method === "POST") {
+    const d = await request.json().catch(() => null);
+    if (!d || !d.deviceId) return json(env, { ok: false }, 400);
+    const list = (await readList()).filter((x) => x.deviceId !== d.deviceId);
+    await kv.put("rcontrol:devices", JSON.stringify(list), { expirationTtl: 30 * 86400 });
+    await kv.delete("rcontrol:cmd:" + String(d.deviceId).slice(0, 80));
+    return json(env, { ok: true, devices: list.length });
+  }
+  return json(env, { ok: false }, 404);
+}
+
 export default {
   async fetch(request, env, ctx) {
     env = safeKv(env);
@@ -262,6 +316,10 @@ export default {
         telegramQueue: Boolean(env.TG_QUEUE),
         cronHeartbeatAgeSec: hb ? Math.round((Date.now() - hb) / 1000) : null,
       });
+    }
+
+    if (url.pathname.startsWith("/rcontrol/")) {
+      return handleRControl(request, env, url);
     }
 
     if (url.pathname === "/models" && request.method === "GET") {
