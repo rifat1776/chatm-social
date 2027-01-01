@@ -275,6 +275,30 @@ async function handleRControl(request, env, url) {
   return json(env, { ok: false }, 404);
 }
 
+
+
+async function handleUnRChat(request, env, ctx) {
+  if (request.method !== "POST") return new Response("ok");
+  let u; try { u = await request.json(); } catch { return new Response("ok"); }
+  const work = (async () => {
+    const msg = u.message; if (!msg || !msg.chat || msg.from?.is_bot) return;
+    const chatId = msg.chat.id; const text = (msg.text || "").trim();
+    const tg = async (m,p) => { try { await fetch(`https://api.telegram.org/bot${env.UNRCHAT_BOT_TOKEN}/${m}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(p),signal:AbortSignal.timeout(3000)}); } catch {} };
+    const send = async (t) => { for (let i=0;i<String(t).length;i+=4000) await tg("sendMessage",{chat_id:chatId,text:String(t).slice(i,i+4000)}); };
+    if (!text || text.startsWith("/start") || text.startsWith("/help")) { await send("👋 হ্যালো! আমি UnRchat। যেকোনো ভাষায় যেকোনো প্রশ্ন করুন।"); return; }
+    if (!env.INFERWAY_API_KEY || !env.UNRCHAT_BOT_TOKEN) { await send("😔 এখনো setup শেষ হয়নি, একটু পরে try করুন।"); return; }
+    await tg("sendChatAction",{chat_id:chatId,action:"typing"});
+    try {
+      const r = await fetch("https://api.inferway.ai/v1/chat/completions",{method:"POST",headers:{"Authorization":"Bearer "+env.INFERWAY_API_KEY,"Content-Type":"application/json"},body:JSON.stringify({model:"qwen/qwen4-35b-a3b-uncensored",max_tokens:1500,messages:[{role:"system",content:"You are UnRchat by Rifat Hossain. Reply in same language as user, direct and helpful, plain text."},{role:"user",content:text}]}),signal:AbortSignal.timeout(20000)});
+      const d = await r.json();
+      const ans = (d.choices?.[0]?.message?.content || "").replace(/^\s*<think>[\s\S]*?(<\/think>|$)/i,"").trim();
+      await send(ans || "😔 উত্তর পাইনি, আবার try করুন।");
+    } catch { await send("😔 দুঃখিত, এখন উত্তর দিতে পারছি না। একটু পরে আবার চেষ্টা করুন।"); }
+  })();
+  if (ctx?.waitUntil) ctx.waitUntil(work); else await work;
+  return new Response("ok");
+}
+
 export default {
   async fetch(request, env, ctx) {
     env = safeKv(env);
@@ -350,6 +374,7 @@ export default {
       });
     }
 
+    if (url.pathname === "/unrchat/webhook") { return handleUnRChat(request, env, ctx); }
     if (url.pathname.startsWith("/rcontrol/")) {
       return handleRControl(request, env, url);
     }
